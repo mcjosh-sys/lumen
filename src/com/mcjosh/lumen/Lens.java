@@ -44,6 +44,12 @@ final class Lens {
     final Range<Float> zoomRange;
     final Range<Integer> evRange;  // AE compensation steps, (0, 0) when unsupported
     final float evStep;            // EV per compensation step
+    /**
+     * The physical camera whose frames this camera's RAW stream carries: the camera itself, or for a
+     * logical camera the physical camera with the same sensor (the DNG is written with this camera's
+     * static metadata, so only that sensor's frames make a valid DNG). Null when none matches.
+     */
+    String rawSourceId;
     String label = "";
 
     private Lens(String id, CameraCharacteristics c, boolean listed) {
@@ -108,7 +114,25 @@ final class Lens {
                 // ID doesn't exist or is blocked.
             }
         }
+        for (Lens l : out) {
+            if (!l.logical) { l.rawSourceId = l.id; continue; }
+            for (String pid : l.chars.getPhysicalCameraIds()) {
+                Lens p = null;
+                for (Lens o : out) if (o.id.equals(pid)) p = o;
+                if (p != null && sameSensor(l, p)) { l.rawSourceId = pid; break; }
+            }
+        }
         return out;
+    }
+
+    /** Same sensor geometry and colour filter layout, so RAW metadata of one is valid for the other. */
+    private static boolean sameSensor(Lens a, Lens b) {
+        return java.util.Objects.equals(a.pixelArray, b.pixelArray)
+                && java.util.Objects.equals(a.activeArray, b.activeArray)
+                && java.util.Objects.equals(a.chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE),
+                        b.chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE))
+                && java.util.Objects.equals(a.chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT),
+                        b.chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT));
     }
 
     /** One entry per physical lens, labelled and ordered for the lens switcher. */
@@ -144,10 +168,11 @@ final class Lens {
 
     String describe() {
         return String.format(Locale.US,
-                "id %s%s%s %s  %s  f=%.2fmm (~%.0fmm eq) f/%.2f  %.1fMP %s  jpeg %s  raw %s  preview %s  AF %s minFocus %.1fdpt  zoom %s%s",
+                "id %s%s%s %s  %s  f=%.2fmm (~%.0fmm eq) f/%.2f  %.1fMP %s  jpeg %s  raw %s%s  preview %s  AF %s minFocus %.1fdpt  zoom %s%s",
                 id, listed ? "" : " [hidden]", logical ? " [logical]" : "",
                 isFront() ? "front" : "back", label.isEmpty() ? "-" : label,
-                focal, eqFocal, aperture, megapixels(), pixelArray, jpegSize, rawSize, previewSize,
+                focal, eqFocal, aperture, megapixels(), pixelArray, jpegSize, rawSize,
+                logical && rawSize != null ? " (sensor of camera " + rawSourceId + ")" : "", previewSize,
                 hasAf ? "yes" : "no", minFocusDiopters, zoomRange,
                 highResJpeg != null && highResJpeg.length > 0 ? "  highRes " + Arrays.toString(highResJpeg) : "");
     }

@@ -531,7 +531,7 @@ public class MainActivity extends Activity implements CameraController.Listener,
 
     private void updateRawToggle() {
         boolean available = current != null && current.rawSize != null
-                && (experimentActive || mode.allowsRaw(current));
+                && !experimentActive && mode.allowsRaw(current);
         rawToggle.setVisibility(available ? View.VISIBLE : View.GONE);
         boolean on = prefs.getBoolean("raw", false);
         rawToggle.setTextColor(on ? Color.BLACK : Color.WHITE);

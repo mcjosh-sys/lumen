@@ -18,8 +18,12 @@ enum Mode {
     /** Modes other than Photo run on the main back camera only. */
     boolean needsMainCamera() { return this != PHOTO; }
 
-    /** RAW (DNG) output is offered only where it was verified not to disturb the HAL pipeline. */
-    boolean allowsRaw(Lens lens) { return this == PRO || (this == PHOTO && !lens.logical); }
+    /**
+     * RAW (DNG) output is offered only where it was verified not to disturb the HAL pipeline: Pro,
+     * and Photo, where HAL MFNR on the logical camera keeps running next to a RAW stream (E24).
+     * Night is not: any RAW stream replaces its night graph with a single frame (E15).
+     */
+    boolean allowsRaw(Lens lens) { return this == PRO || this == PHOTO; }
 
     /** Text shown while a slow multi-frame capture is running, or null for normal captures. */
     String busyText() {

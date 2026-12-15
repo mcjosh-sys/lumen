@@ -5,6 +5,7 @@ import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureFailure;
@@ -13,6 +14,7 @@ import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.StreamConfigurationMap;
 import android.hardware.camera2.params.SessionConfiguration;
 import android.media.Image;
 import android.media.ImageReader;
@@ -120,6 +122,8 @@ final class CameraController {
     private boolean lockPending;     // lock AE once focus and exposure settle on the tapped point
     private long lockRequestedAt;
     private ShotInfo currentShot;
+    private String activePhysicalId; // logical camera: the physical camera of the latest result (logged)
+    private boolean rawSkipNoted;    // told the user this session that a shot had no DNG
     private SurfaceTexture texture;
     private boolean raw;
     private CameraDevice device;
@@ -135,6 +139,34 @@ final class CameraController {
     private final Runnable captureWatchdog = this::onCaptureTimeout;
     private final Map<Long, Image> rawImages = new HashMap<>();
     private final Map<Long, TotalCaptureResult> rawResults = new HashMap<>();
+    private final java.util.Set<Long> rawDropped = new java.util.HashSet<>();   // failed shots' RAW timestamps
+    private final List<PhysOut> physOuts = new ArrayList<>();   // experiment: physical camera streams
+
+    /**
+     * An experiment stream bound to one physical camera, with the current shot's frame and physical
+     * result waiting to pair. Pairing is per shot, not by timestamp: with ZSL the physical result's
+     * timestamp is not the frame's (docs/device-results.md E33).
+     */
+    private static final class PhysOut {
+        final Experiment.PhysStream stream;
+        final CameraCharacteristics chars;
+        final ImageReader reader;
+        Image image;
+        CaptureResult result;
+
+        /** Drops what an earlier shot left unpaired, so it never holds one of the reader's buffers. */
+        void reset() {
+            if (image != null) image.close();
+            image = null;
+            result = null;
+        }
+
+        PhysOut(Experiment.PhysStream stream, CameraCharacteristics chars, ImageReader reader) {
+            this.stream = stream;
+            this.chars = chars;
+            this.reader = reader;
+        }
+    }
 
     private volatile int deviceOrientation;
 
@@ -212,6 +244,7 @@ final class CameraController {
             evSteps = 0;
             aeLocked = false;
             lockPending = false;
+            rawSkipNoted = false;
             zoom = clampZoom(zoomRatio);
             loadRecipe();
             rawWanted = useRaw;
@@ -260,9 +293,13 @@ final class CameraController {
         });
     }
 
-    /** RAW stream wanted for this session: the file's or recipe's setting, else the button. */
+    /**
+     * RAW stream wanted for this session: the file's or recipe's setting, else the button where the
+     * mode allows RAW. An experiment file gets RAW only from its own "raw = on": a RAW stream next to
+     * some vendor sessions crashes the camera HAL (108MP, docs/device-results.md E25).
+     */
     private boolean wantRaw() {
-        return (exp.raw != null ? exp.raw : rawWanted && (fromFile || mode.allowsRaw(lens))) && lens.rawSize != null;
+        return (exp.raw != null ? exp.raw : !fromFile && rawWanted && mode.allowsRaw(lens)) && lens.rawSize != null;
     }
 
     /** Zoom ratio for lenses with CONTROL_ZOOM_RATIO (the logical back camera spans 0.6-10×). */
@@ -535,6 +572,26 @@ final class CameraController {
                 rawReader.setOnImageAvailableListener(this::onRaw, bg);
                 outs.add(new OutputConfiguration(rawReader.getSurface()));
             }
+            for (Experiment.PhysStream ps2 : exp.phys) {
+                CameraCharacteristics pc = manager.getCameraCharacteristics(ps2.id);
+                Size sz = ps2.size;
+                if (sz == null) {
+                    StreamConfigurationMap m = pc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                    Size[] sizes = m == null ? null : m.getOutputSizes(ps2.format);
+                    if (sizes != null) for (Size c : sizes) {
+                        if (sz == null || (long) c.getWidth() * c.getHeight() > (long) sz.getWidth() * sz.getHeight()) sz = c;
+                    }
+                    if (sz == null) throw new IllegalArgumentException("camera " + ps2.id + " has no size for " + ps2);
+                }
+                ImageReader pr = ImageReader.newInstance(sz.getWidth(), sz.getHeight(), ps2.format, 2);
+                PhysOut po = new PhysOut(ps2, pc, pr);
+                pr.setOnImageAvailableListener(r -> onPhysImage(po), bg);
+                OutputConfiguration oc = new OutputConfiguration(pr.getSurface());
+                oc.setPhysicalCameraId(ps2.id);
+                outs.add(oc);
+                physOuts.add(po);
+                Log.i(EXP_TAG, "physical stream " + ps2 + " -> " + sz);
+            }
             if (exp.extraYuv != null) {
                 // Experiment: an extra YUV stream (like MIUI's analysis callback) that the preview feeds.
                 extraYuvReader = ImageReader.newInstance(exp.extraYuv.getWidth(), exp.extraYuv.getHeight(),
@@ -554,10 +611,10 @@ final class CameraController {
                             session = s;
                             if (fromFile) {
                                 Log.i(EXP_TAG, String.format(Locale.US,
-                                        "session configured: type=0x%x preview=%s still=%s fmt=0x%x usage=%s maxImages=%d raw=%b extraYuv=%s",
+                                        "session configured: type=0x%x preview=%s still=%s fmt=0x%x usage=%s maxImages=%d raw=%b extraYuv=%s phys=%s",
                                         sessionType, ps, stillSize, stillFormat,
                                         exp.stillUsage == null ? "default" : "0x" + Long.toHexString(exp.stillUsage),
-                                        stillImages, raw, exp.extraYuv));
+                                        stillImages, raw, exp.extraYuv, exp.phys));
                             }
                             startPreview();
                             listener.onOpened(lens, ps);
@@ -590,6 +647,7 @@ final class CameraController {
             listener.onError("Preview failed: " + e.getMessage());
             return;
         }
+        activePhysicalId = null;
         preview.addTarget(previewSurface);
         if (extraYuvReader != null) preview.addTarget(extraYuvReader.getSurface());
         preview.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
@@ -821,6 +879,13 @@ final class CameraController {
     private void process(CaptureResult r) {
         Integer ae = r.get(CaptureResult.CONTROL_AE_STATE);
         boolean total = r instanceof TotalCaptureResult;
+        if (total && lens.logical) {
+            String pid = r.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
+            if (pid != null && !pid.equals(activePhysicalId)) {
+                Log.i(TAG, String.format(Locale.US, "camera %s: physical camera %s active at %.2f×", lens.id, pid, zoom));
+                activePhysicalId = pid;
+            }
+        }
         boolean fresh = fresh(r);
         // Pro metering continues through the lock/precapture wait, so a shot that waited for AE
         // is planned from the converged exposure rather than from before the press.
@@ -929,10 +994,16 @@ final class CameraController {
         final int token = pendingCapture;
         b.addTarget(jpegReader.getSurface());
         if (Boolean.TRUE.equals(exp.stillWithPreview)) b.addTarget(previewSurface);
+        // On a logical camera the RAW frame may come from another sensor than the photo (vili camera 4
+        // at 0.6×). It is captured anyway, which E24 showed costs the HAL graph nothing, and the
+        // still's own result decides whether it becomes a DNG (writeDngIfReady): a camera id from
+        // the preview can be stale right after a zoom change.
         if (raw) {
             b.addTarget(rawReader.getSurface());
             b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON);
         }
+        for (PhysOut po : physOuts) po.reset();
+        if (!exp.physSeparate) for (PhysOut po : physOuts) b.addTarget(po.reader.getSurface());
         b.set(CaptureRequest.CONTROL_AF_MODE, preview.get(CaptureRequest.CONTROL_AF_MODE));
         b.set(CaptureRequest.CONTROL_AF_REGIONS, preview.get(CaptureRequest.CONTROL_AF_REGIONS));
         b.set(CaptureRequest.CONTROL_AE_REGIONS, preview.get(CaptureRequest.CONTROL_AE_REGIONS));
@@ -968,8 +1039,10 @@ final class CameraController {
                     stillIso, manualIso == null ? " (auto)" : "", stillExposureNs,
                     manualExposureNs == null ? " (auto)" : "", meteredProduct));
         }
+        final long[] startedAt = {0};   // the frame's sensor timestamp: its RAW image has the same
         capture(b.build(), new CameraCaptureSession.CaptureCallback() {
             @Override public void onCaptureStarted(CameraCaptureSession s, CaptureRequest r, long ts, long frame) {
+                startedAt[0] = ts;
                 listener.onShutter();
             }
             @Override public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult result) {
@@ -985,6 +1058,7 @@ final class CameraController {
                             result.get(CaptureResult.SENSOR_FRAME_DURATION),
                             result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST)));
                     dumpVendorKeys("still[" + lens.id + "]", result);
+                    if (!physOuts.isEmpty()) onPhysResults(result);
                 }
                 if (raw) {
                     Long ts = result.get(CaptureResult.SENSOR_TIMESTAMP);
@@ -994,12 +1068,51 @@ final class CameraController {
             }
             @Override public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r, CaptureFailure f) {
                 if (s != session) return;
+                // No result will pair with this shot's RAW frame: release it (now or when it comes).
+                if (raw && startedAt[0] != 0) dropRaw(startedAt[0]);
                 endCapture(token, "Capture failed (reason " + f.getReason() + ")");
                 unlock();
             }
             @Override public void onCaptureBufferLost(CameraCaptureSession s, CaptureRequest r, Surface target, long frame) {
                 if (s != session || jpegReader == null || target != jpegReader.getSurface()) return;
                 endCapture(token, "The camera dropped the photo");
+            }
+        });
+        if (exp.physSeparate && !physOuts.isEmpty()) capturePhysSeparately();
+    }
+
+    /**
+     * Experiment (phys.separate): the physical streams from their own request right after the still,
+     * with the preview's recipe keys, so the HAL's still graph never sees them.
+     */
+    private void capturePhysSeparately() {
+        CaptureRequest.Builder rb;
+        try {
+            rb = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+        } catch (CameraAccessException | RuntimeException e) {
+            Log.e(EXP_TAG, "separate physical request: " + e.getMessage());
+            return;
+        }
+        for (PhysOut po : physOuts) rb.addTarget(po.reader.getSurface());
+        rb.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON);
+        rb.set(CaptureRequest.CONTROL_AF_MODE, preview.get(CaptureRequest.CONTROL_AF_MODE));
+        rb.set(CaptureRequest.CONTROL_AF_REGIONS, preview.get(CaptureRequest.CONTROL_AF_REGIONS));
+        rb.set(CaptureRequest.CONTROL_AE_REGIONS, preview.get(CaptureRequest.CONTROL_AE_REGIONS));
+        rb.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps);
+        rb.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked);
+        if (lens.zoomRange != null) rb.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
+        List<String> errors = new ArrayList<>();
+        Experiment.apply(rb, exp.preview, errors);
+        logErrors("separate physical request", errors);
+        capture(rb.build(), new CameraCaptureSession.CaptureCallback() {
+            @Override public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult result) {
+                if (s != session) return;
+                Log.i(EXP_TAG, String.format(Locale.US, "separate physical request: result after %d ms",
+                        (SystemClock.elapsedRealtimeNanos() - stillRequestedNs) / 1_000_000));
+                onPhysResults(result);
+            }
+            @Override public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r, CaptureFailure f) {
+                Log.e(EXP_TAG, "separate physical request FAILED (reason " + f.getReason() + ")");
             }
         });
     }
@@ -1120,10 +1233,33 @@ final class CameraController {
     }
 
     private void onRaw(ImageReader r) {
-        Image img = r.acquireNextImage();
+        Image img;
+        try {
+            img = r.acquireNextImage();
+        } catch (IllegalStateException e) {
+            Log.e(TAG, "RAW frame dropped: all RAW buffers are held", e);
+            return;
+        }
         if (img == null) return;
-        rawImages.put(img.getTimestamp(), img);
-        writeDngIfReady(img.getTimestamp());
+        long ts = img.getTimestamp();
+        if (rawDropped.remove(ts)) { img.close(); return; }
+        // Shots run one at a time, so an older frame or result still waiting for its partner belongs
+        // to a capture that failed or timed out; it would hold one of the reader's buffers for good.
+        for (java.util.Iterator<Map.Entry<Long, Image>> it = rawImages.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<Long, Image> e = it.next();
+            if (e.getKey() < ts) { e.getValue().close(); it.remove(); }
+        }
+        rawResults.keySet().removeIf(k -> k < ts);
+        rawImages.put(ts, img);
+        writeDngIfReady(ts);
+    }
+
+    /** Releases the RAW frame of a failed shot, or marks it to be released when it arrives. */
+    private void dropRaw(long ts) {
+        rawResults.remove(ts);
+        Image img = rawImages.remove(ts);
+        if (img != null) img.close();
+        else rawDropped.add(ts);
     }
 
     private void writeDngIfReady(long ts) {
@@ -1132,7 +1268,96 @@ final class CameraController {
         if (img == null || res == null) return;
         rawImages.remove(ts);
         rawResults.remove(ts);
+        // Experiments keep every RAW frame, matching or not (that is what they look at).
+        if (!fromFile && !rawMatchesPhoto(res)) {
+            img.close();
+            noteRawSkipped(res);
+            return;
+        }
         saver.saveDng(lens.chars, res, img, shotOrientation);
+    }
+
+    /** Experiment: an image from a physical camera stream (see Experiment#phys). */
+    private void onPhysImage(PhysOut po) {
+        Image img;
+        try {
+            img = po.reader.acquireNextImage();
+        } catch (IllegalStateException e) {
+            Log.e(EXP_TAG, "physical " + po.stream.id + " frame dropped: all buffers are held", e);
+            return;
+        }
+        if (img == null) return;
+        Log.i(EXP_TAG, String.format(Locale.US, "physical %s image %dx%d fmt=0x%x ts=%d after %d ms",
+                po.stream.id, img.getWidth(), img.getHeight(), img.getFormat(), img.getTimestamp(),
+                (SystemClock.elapsedRealtimeNanos() - stillRequestedNs) / 1_000_000));
+        if (po.stream.format != ImageFormat.RAW_SENSOR) { img.close(); return; }
+        if (po.image != null) {
+            Log.w(EXP_TAG, "physical " + po.stream.id + ": a second frame in one shot; keeping the newer");
+            po.image.close();
+        }
+        po.image = img;
+        pairPhys(po);
+    }
+
+    /** Experiment: the physical camera results of a still, logged and paired with physical RAW frames. */
+    private void onPhysResults(TotalCaptureResult result) {
+        Map<String, CaptureResult> all = result.getPhysicalCameraResults();
+        Log.i(EXP_TAG, "still physical results: " + all.keySet() + ", active "
+                + result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID));
+        for (Map.Entry<String, CaptureResult> e : all.entrySet()) {
+            CaptureResult r = e.getValue();
+            Log.i(EXP_TAG, String.format(Locale.US, "physical %s result: ts=%s ISO %s exp %s ns focal %s shading map %s",
+                    e.getKey(), r.get(CaptureResult.SENSOR_TIMESTAMP), r.get(CaptureResult.SENSOR_SENSITIVITY),
+                    r.get(CaptureResult.SENSOR_EXPOSURE_TIME), r.get(CaptureResult.LENS_FOCAL_LENGTH),
+                    r.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP) != null));
+        }
+        for (PhysOut po : physOuts) {
+            if (po.stream.format != ImageFormat.RAW_SENSOR) continue;
+            CaptureResult r = all.get(po.stream.id);
+            if (r == null) {
+                Log.w(EXP_TAG, "no physical result for camera " + po.stream.id + ": its RAW gets no DNG");
+                continue;
+            }
+            po.result = r;
+            pairPhys(po);
+        }
+    }
+
+    /** Writes the DNG once this shot's physical frame and result are both in. */
+    private void pairPhys(PhysOut po) {
+        if (po.image == null || po.result == null) return;
+        Long rts = po.result.get(CaptureResult.SENSOR_TIMESTAMP);
+        if (rts == null || rts != po.image.getTimestamp()) {
+            Log.w(EXP_TAG, "physical " + po.stream.id + ": frame ts " + po.image.getTimestamp() + " != result ts " + rts
+                    + " (the DNG's metadata is from the result's frame)");
+        }
+        saver.saveDng(po.chars, po.result, po.image, shotOrientation);
+        po.image = null;   // the saver closes it
+        po.result = null;
+    }
+
+    /**
+     * True when the RAW frame of the shot with result {@code r} shows what its photo shows. A
+     * physical camera always; a logical one only while the physical camera that its RAW stream
+     * reads was the active one (vili camera 4: RAW is always the main sensor, so not at 0.6×, see
+     * docs/device-results.md E24).
+     */
+    private boolean rawMatchesPhoto(CaptureResult r) {
+        if (!lens.logical) return true;
+        if (lens.rawSourceId == null) return false;
+        String id = r.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
+        if (id != null) return id.equals(lens.rawSourceId);
+        Float z = r.get(CaptureResult.CONTROL_ZOOM_RATIO);
+        return (z != null ? z : zoom) >= 1f;   // no report: the wide camera from 1× (the SAT switch-over)
+    }
+
+    private void noteRawSkipped(CaptureResult r) {
+        Log.i(TAG, String.format(Locale.US, "no DNG: camera %s active at %s×, RAW is camera %s",
+                r.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID),
+                r.get(CaptureResult.CONTROL_ZOOM_RATIO), lens.rawSourceId));
+        if (rawSkipNoted) return;
+        rawSkipNoted = true;
+        listener.onError("No DNG at this zoom: RAW comes from the main camera only");
     }
 
     /** Clockwise rotation that makes the sensor image upright for the current device orientation. */
@@ -1195,6 +1420,13 @@ final class CameraController {
         for (Image i : rawImages.values()) i.close();
         rawImages.clear();
         rawResults.clear();
+        rawDropped.clear();
+        for (PhysOut po : physOuts) {
+            po.reader.setOnImageAvailableListener(null, null);
+            po.reset();
+            saver.closeAfterSaves(po.reader);
+        }
+        physOuts.clear();
         if (previewSurface != null) { previewSurface.release(); previewSurface = null; }
         setState(PREVIEW);
     }

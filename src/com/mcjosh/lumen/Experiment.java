@@ -34,7 +34,12 @@ import java.util.Locale;
  * base         = photo | night | pro | hires  start from that mode's built-in recipe; the file's
  *                                             lines are added after it (later lines win)
  * camera       = 0                           open this camera id (overrides the lens chips)
- * raw          = on | off                    RAW stream on/off (overrides the RAW button)
+ * raw          = on | off                    RAW stream on/off (experiments ignore the RAW button)
+ * phys.2.raw   = on | 3280x2464              extra stream bound to physical camera 2 of a logical
+ * phys.2.yuv   = 1600x1200                    camera (largest size for "on"); still requests target
+ *                                             it, a RAW one is saved as a DNG with camera 2's metadata
+ * phys.separate = on                         target the phys streams from a second request sent right
+ *                                             after the still (preview settings) instead of the still
  * all.&lt;key&gt;:&lt;type&gt; = &lt;value&gt;               session parameter AND every preview/still request
  * session.&lt;key&gt;:&lt;type&gt; = &lt;value&gt;           session parameter
  * preview.&lt;key&gt;:&lt;type&gt; = &lt;value&gt;           added to every preview request
@@ -61,6 +66,24 @@ final class Experiment {
     final List<Entry> preview = new ArrayList<>();
     final List<Entry> still = new ArrayList<>();
     final List<String> problems = new ArrayList<>();
+    /** Streams bound to one physical camera of a logical camera (OutputConfiguration#setPhysicalCameraId). */
+    final List<PhysStream> phys = new ArrayList<>();
+
+    static final class PhysStream {
+        final String id;
+        final int format;   // ImageFormat.RAW_SENSOR or YUV_420_888
+        final Size size;    // null: the largest the physical camera offers
+
+        PhysStream(String id, int format, Size size) {
+            this.id = id;
+            this.format = format;
+            this.size = size;
+        }
+
+        @Override public String toString() {
+            return id + ":" + (format == ImageFormat.RAW_SENSOR ? "raw" : "yuv") + (size == null ? "" : "@" + size);
+        }
+    }
     Integer sessionType;
     Size stillSize;
     Integer stillFormat;
@@ -74,12 +97,14 @@ final class Experiment {
     Integer stillTemplate;
     Size extraYuv;
     boolean swapChroma;
+    boolean physSeparate;
 
     boolean isEmpty() {
         return session.isEmpty() && preview.isEmpty() && still.isEmpty() && sessionType == null
                 && stillSize == null && stillFormat == null && stillUsage == null && stillMaxImages == null
                 && previewSize == null && cameraId == null && base == null && raw == null
-                && stillWithPreview == null && stillTemplate == null && extraYuv == null && !swapChroma;
+                && stillWithPreview == null && stillTemplate == null && extraYuv == null && !swapChroma
+                && phys.isEmpty() && !physSeparate;
     }
 
     int entryCount() {
@@ -88,7 +113,7 @@ final class Experiment {
                 + (stillUsage != null ? 1 : 0) + (stillMaxImages != null ? 1 : 0) + (previewSize != null ? 1 : 0)
                 + (cameraId != null ? 1 : 0) + (base != null ? 1 : 0) + (raw != null ? 1 : 0)
                 + (stillWithPreview != null ? 1 : 0) + (stillTemplate != null ? 1 : 0) + (extraYuv != null ? 1 : 0)
-                + (swapChroma ? 1 : 0);
+                + (swapChroma ? 1 : 0) + phys.size() + (physSeparate ? 1 : 0);
     }
 
     static Experiment load(File file) {
@@ -203,6 +228,9 @@ final class Experiment {
             case "raw":
                 raw = parseBool(rhs);
                 return;
+            case "phys.separate":
+                physSeparate = parseBool(rhs);
+                return;
             case "still.maxImages":
                 stillMaxImages = Integer.decode(rhs);
                 return;
@@ -229,6 +257,10 @@ final class Experiment {
             default:
                 break;
         }
+        if (lhs.startsWith("phys.")) {
+            parsePhys(lhs, rhs);
+            return;
+        }
         int dot = lhs.indexOf('.'), colon = lhs.lastIndexOf(':');
         if (dot < 0 || colon < dot) throw new IllegalArgumentException("expected <target>.<key>:<type> = <value>");
         String target = lhs.substring(0, dot), name = lhs.substring(dot + 1, colon).trim(), type = lhs.substring(colon + 1).trim();
@@ -240,6 +272,25 @@ final class Experiment {
             case "still": still.add(entry); break;
             default: throw new IllegalArgumentException("unknown target '" + target + "'");
         }
+    }
+
+    /** {@code phys.<id>.raw = on | off | WxH} or {@code phys.<id>.yuv = WxH}; a later line for the same stream wins. */
+    private void parsePhys(String lhs, String rhs) {
+        String[] parts = lhs.split("\\.");
+        if (parts.length != 3 || parts[1].isEmpty()) throw new IllegalArgumentException("expected phys.<camera id>.raw|yuv");
+        int format;
+        switch (parts[2]) {
+            case "raw": format = ImageFormat.RAW_SENSOR; break;
+            case "yuv": format = ImageFormat.YUV_420_888; break;
+            default: throw new IllegalArgumentException("phys streams are raw or yuv");
+        }
+        String id = parts[1];
+        phys.removeIf(p -> p.id.equals(id) && p.format == format);
+        String v = rhs.toLowerCase(Locale.US);
+        if (v.equals("off") || v.equals("0") || v.equals("false")) return;
+        Size size = v.equals("on") || v.equals("1") || v.equals("true") ? null : parseSize(rhs);
+        if (size == null && format == ImageFormat.YUV_420_888) throw new IllegalArgumentException("phys yuv needs a size");
+        phys.add(new PhysStream(id, format, size));
     }
 
     @SuppressWarnings({ "unchecked", "rawtypes" })
