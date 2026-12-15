@@ -62,12 +62,40 @@ final class MediaSaver {
                 Uri uri = write("jpg", "image/jpeg", out -> jpeg.writeTo(out));
                 if (uri == null) return;
                 setOrientation(uri, orientationDeg);
-                callback.onSaved(uri, null);
+                callback.onSaved(uri, loadThumbnail(uri));
             } catch (OutOfMemoryError e) {
                 Log.e(CameraController.TAG, "YUV encode out of memory", e);
                 callback.onSaveError("Out of memory encoding " + width + "x" + height);
             }
         });
+    }
+
+    /** Thumbnail of a saved image via MediaStore (which applies the EXIF orientation). */
+    Bitmap loadThumbnail(Uri uri) {
+        try {
+            return resolver.loadThumbnail(uri, new android.util.Size(THUMB_PX, THUMB_PX), null);
+        } catch (IOException | RuntimeException e) {
+            Log.w(CameraController.TAG, "thumbnail " + uri, e);
+            return null;
+        }
+    }
+
+    /** The newest photo Lumen saved, or null. Lets the thumbnail survive app restarts. */
+    Uri latestPhoto() {
+        Uri collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+        android.os.Bundle q = new android.os.Bundle();
+        q.putString(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION,
+                MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ? AND " + MediaStore.MediaColumns.MIME_TYPE + " = ?");
+        q.putStringArray(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, new String[] { DIR + "%", "image/jpeg" });
+        q.putString(android.content.ContentResolver.QUERY_ARG_SQL_SORT_ORDER,
+                MediaStore.MediaColumns.DATE_ADDED + " DESC, " + MediaStore.MediaColumns._ID + " DESC");
+        q.putInt(android.content.ContentResolver.QUERY_ARG_LIMIT, 1);
+        try (android.database.Cursor c = resolver.query(collection, new String[] { MediaStore.MediaColumns._ID }, q, null)) {
+            if (c != null && c.moveToFirst()) return android.content.ContentUris.withAppendedId(collection, c.getLong(0));
+        } catch (RuntimeException e) {
+            Log.w(CameraController.TAG, "latest photo query", e);
+        }
+        return null;
     }
 
     private void setOrientation(Uri uri, int deg) {

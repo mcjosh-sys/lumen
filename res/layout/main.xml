@@ -11,6 +11,20 @@
         android:layout_height="match_parent"
         android:layout_gravity="top" />
 
+    <TextView
+        android:id="@+id/busy"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:background="@drawable/chip"
+        android:paddingStart="20dp"
+        android:paddingTop="10dp"
+        android:paddingEnd="20dp"
+        android:paddingBottom="10dp"
+        android:textColor="@android:color/white"
+        android:textSize="16sp"
+        android:visibility="gone" />
+
     <View
         android:id="@+id/focus_ring"
         android:layout_width="72dp"
@@ -60,13 +74,30 @@
         android:orientation="vertical"
         android:paddingBottom="40dp">
 
-        <LinearLayout
-            android:id="@+id/lens_row"
+        <HorizontalScrollView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:fillViewport="true"
+            android:paddingBottom="16dp"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:id="@+id/lens_row"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:gravity="center"
+                android:orientation="horizontal"
+                android:paddingStart="8dp"
+                android:paddingEnd="8dp" />
+        </HorizontalScrollView>
+
+        <LinearLayout
+            android:id="@+id/mode_row"
+            android:layout_width="match_parent"
+            android:layout_height="40dp"
+            android:layout_marginBottom="8dp"
             android:gravity="center"
-            android:orientation="horizontal"
-            android:paddingBottom="24dp" />
+            android:orientation="horizontal" />
 
         <FrameLayout
             android:layout_width="match_parent"

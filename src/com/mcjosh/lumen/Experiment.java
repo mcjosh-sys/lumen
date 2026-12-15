@@ -14,8 +14,9 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Developer experiments loaded from a text file each time a camera opens, so vendor-tag
- * hypotheses can be tested on the device without rebuilding. Lines:
+ * A camera configuration in a small text format: the built-in mode recipes (see {@link Mode}) and
+ * developer experiments loaded from a file each time a camera opens, so vendor-tag hypotheses can
+ * be tested on the device without rebuilding. Lines:
  *
  * <pre>
  * # comment
@@ -29,6 +30,7 @@ import java.util.Locale;
  * still.template = still | zsl | preview | manual   capture template for the still request
  * preview.size = 1440x1080                   preview stream size override
  * extra.yuv    = 1600x1200                   extra YUV stream in the session, fed by the preview
+ * still.swapChroma = on                      the HAL's YUV still has Cb/Cr swapped (vili night mode)
  * camera       = 0                           open this camera id (overrides the lens chips)
  * raw          = on | off                    RAW stream on/off (overrides the RAW button)
  * all.&lt;key&gt;:&lt;type&gt; = &lt;value&gt;               session parameter AND every preview/still request
@@ -68,12 +70,13 @@ final class Experiment {
     Boolean stillWithPreview;
     Integer stillTemplate;
     Size extraYuv;
+    boolean swapChroma;
 
     boolean isEmpty() {
         return session.isEmpty() && preview.isEmpty() && still.isEmpty() && sessionType == null
                 && stillSize == null && stillFormat == null && stillUsage == null && stillMaxImages == null
                 && previewSize == null && cameraId == null && raw == null
-                && stillWithPreview == null && stillTemplate == null && extraYuv == null;
+                && stillWithPreview == null && stillTemplate == null && extraYuv == null && !swapChroma;
     }
 
     int entryCount() {
@@ -81,31 +84,48 @@ final class Experiment {
                 + (sessionType != null ? 1 : 0) + (stillSize != null ? 1 : 0) + (stillFormat != null ? 1 : 0)
                 + (stillUsage != null ? 1 : 0) + (stillMaxImages != null ? 1 : 0) + (previewSize != null ? 1 : 0)
                 + (cameraId != null ? 1 : 0) + (raw != null ? 1 : 0)
-                + (stillWithPreview != null ? 1 : 0) + (stillTemplate != null ? 1 : 0) + (extraYuv != null ? 1 : 0);
+                + (stillWithPreview != null ? 1 : 0) + (stillTemplate != null ? 1 : 0) + (extraYuv != null ? 1 : 0)
+                + (swapChroma ? 1 : 0);
     }
 
     static Experiment load(File file) {
         Experiment e = new Experiment();
         if (file == null || !file.isFile()) return e;
         try (BufferedReader r = new BufferedReader(new FileReader(file, StandardCharsets.UTF_8))) {
-            String line;
-            int n = 0;
-            while ((line = r.readLine()) != null) {
-                n++;
-                int hash = line.indexOf('#');
-                if (hash >= 0) line = line.substring(0, hash);
-                line = line.trim();
-                if (line.isEmpty()) continue;
-                try {
-                    e.parseLine(line);
-                } catch (RuntimeException ex) {
-                    e.problems.add("line " + n + ": " + ex.getMessage());
-                }
-            }
+            e.parse(r);
         } catch (IOException ex) {
             e.problems.add(file + ": " + ex.getMessage());
         }
         return e;
+    }
+
+    /** Parses a built-in recipe. Recipes are fixed text, so any problem is a programming error. */
+    static Experiment parse(String text) {
+        Experiment e = new Experiment();
+        try {
+            e.parse(new BufferedReader(new java.io.StringReader(text)));
+        } catch (IOException ex) {
+            throw new IllegalStateException(ex);
+        }
+        if (!e.problems.isEmpty()) throw new IllegalArgumentException("recipe: " + e.problems);
+        return e;
+    }
+
+    private void parse(BufferedReader r) throws IOException {
+        String line;
+        int n = 0;
+        while ((line = r.readLine()) != null) {
+            n++;
+            int hash = line.indexOf('#');
+            if (hash >= 0) line = line.substring(0, hash);
+            line = line.trim();
+            if (line.isEmpty()) continue;
+            try {
+                parseLine(line);
+            } catch (RuntimeException ex) {
+                problems.add("line " + n + ": " + ex.getMessage());
+            }
+        }
     }
 
     private void parseLine(String line) {
@@ -124,6 +144,9 @@ final class Experiment {
                 return;
             case "extra.yuv":
                 extraYuv = parseSize(rhs);
+                return;
+            case "still.swapChroma":
+                swapChroma = parseBool(rhs);
                 return;
             case "camera":
                 cameraId = rhs;

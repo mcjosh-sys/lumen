@@ -44,8 +44,20 @@ final class CameraController {
         void onOpened(Lens lens, Size previewSize);
         void onStatus(String text);
         void onShutter();
+        /** A slow capture started (text to show) ; cleared by the next save, save error or error. */
+        void onBusy(String text);
         void onError(String message);
     }
+
+    // Qualcomm ISO/exposure priority (what MIUI's Pro mode drives; see miui-hal-spec.md 3.6).
+    private static final CaptureRequest.Key<Integer> QTI_SELECT_PRIORITY = new CaptureRequest.Key<>(
+            "org.codeaurora.qcamera3.iso_exp_priority.select_priority", Integer.class);
+    private static final CaptureRequest.Key<Long> QTI_ISO_EXP_PRIORITY = new CaptureRequest.Key<>(
+            "org.codeaurora.qcamera3.iso_exp_priority.use_iso_exp_priority", Long.class);
+    private static final CaptureRequest.Key<Integer> QTI_ISO_VALUE = new CaptureRequest.Key<>(
+            "org.codeaurora.qcamera3.iso_exp_priority.use_iso_value", Integer.class);
+    /** Longest exposure the Pro preview uses; longer shutter speeds apply to the still only. */
+    private static final long PREVIEW_MAX_EXPOSURE_NS = 125_000_000L;
 
     // Still-capture state machine: lock focus, run AE precapture, then shoot.
     private static final int PREVIEW = 0, WAIT_LOCK = 1, WAIT_PRECAPTURE = 2, WAIT_NON_PRECAPTURE = 3, TAKING = 4;
@@ -62,6 +74,10 @@ final class CameraController {
     // Camera-thread state.
     private int generation;          // bumped on close; stale callbacks compare against it
     private Lens lens;
+    private Mode mode = Mode.PHOTO;
+    private float zoom = 1f;
+    private Integer manualIso;       // Pro: null = auto
+    private Long manualExposureNs;   // Pro: null = auto
     private SurfaceTexture texture;
     private boolean raw;
     private CameraDevice device;
@@ -78,10 +94,12 @@ final class CameraController {
 
     private volatile int deviceOrientation;
 
-    // Developer experiments (see Experiment): reloaded on every camera open.
+    // The active recipe: the mode's built-in one, or a developer experiment file (see Experiment)
+    // when that file is non-empty. Reloaded on every camera open.
     static final String EXP_TAG = "LumenExp";
     private final File experimentFile;
     private Experiment exp = new Experiment();
+    private boolean fromFile;
     private boolean dumpedPreview;
     private long stillRequestedNs;
 
@@ -111,33 +129,68 @@ final class CameraController {
         bg = null;
     }
 
-    void open(Lens l, SurfaceTexture st, boolean useRaw) {
+    void open(Lens l, Mode m, SurfaceTexture st, boolean useRaw, float zoomRatio) {
         post(() -> {
             closeCamera();
             lens = l;
+            mode = m;
             texture = st;
-            loadExperiment();
-            raw = (exp.raw != null ? exp.raw : useRaw) && l.rawSize != null;
+            zoom = clampZoom(zoomRatio);
+            loadRecipe();
+            raw = (exp.raw != null ? exp.raw : useRaw && (fromFile || mode.allowsRaw(l))) && l.rawSize != null;
             openCamera();
         });
     }
 
-    private void loadExperiment() {
-        exp = Experiment.load(experimentFile);
-        for (String p : exp.problems) Log.w(EXP_TAG, "experiment: " + p);
-        if (!exp.problems.isEmpty()) listener.onError("Experiment file: " + exp.problems.get(0));
-        if (!exp.isEmpty()) Log.i(EXP_TAG, "experiment active for camera " + lens.id + ": " + exp.entryCount() + " entries");
+    private void loadRecipe() {
+        Experiment file = Experiment.load(experimentFile);
+        for (String p : file.problems) Log.w(EXP_TAG, "experiment: " + p);
+        if (!file.problems.isEmpty()) listener.onError("Experiment file: " + file.problems.get(0));
+        fromFile = !file.isEmpty();
+        if (fromFile) {
+            exp = file;
+            Log.i(EXP_TAG, "experiment active for camera " + lens.id + ": " + exp.entryCount() + " entries");
+        } else {
+            exp = mode.recipe(lens);
+        }
     }
 
     void setRaw(boolean on) {
         post(() -> {
             if (lens == null || device == null) return;
-            boolean want = on && lens.rawSize != null;
+            boolean want = on && lens.rawSize != null && (fromFile || mode.allowsRaw(lens));
             if (want == raw) return;
             raw = want;
             closeSession();
             createSession();
         });
+    }
+
+    /** Zoom ratio for lenses with CONTROL_ZOOM_RATIO (the logical back camera spans 0.6-10×). */
+    void setZoom(float ratio) {
+        post(() -> {
+            if (lens == null) return;
+            zoom = clampZoom(ratio);
+            if (preview == null || lens.zoomRange == null) return;
+            preview.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
+            if (state == PREVIEW) repeat();
+        });
+    }
+
+    /** Pro mode ISO and shutter; null means auto. Kept across camera re-opens. */
+    void setManual(Integer iso, Long exposureNs) {
+        post(() -> {
+            manualIso = iso;
+            manualExposureNs = exposureNs;
+            if (preview == null) return;
+            applyManual(preview, true);
+            if (state == PREVIEW) repeat();
+        });
+    }
+
+    private float clampZoom(float z) {
+        if (lens == null || lens.zoomRange == null) return 1f;
+        return Math.max(lens.zoomRange.getLower(), Math.min(lens.zoomRange.getUpper(), z));
     }
 
     void setDeviceOrientation(int degrees) { deviceOrientation = degrees; }
@@ -146,7 +199,9 @@ final class CameraController {
         post(() -> {
             if (session == null || state != PREVIEW) return;
             shotOrientation = jpegOrientation();
-            if (lens.hasAf) {
+            if (manualShutter()) {
+                captureStill();
+            } else if (lens.hasAf) {
                 preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
                 setState(WAIT_LOCK);
                 capture(preview.build(), previewCallback);
@@ -277,7 +332,7 @@ final class CameraController {
                         @Override public void onConfigured(CameraCaptureSession s) {
                             if (gen != generation) { s.close(); return; }
                             session = s;
-                            if (!exp.isEmpty()) {
+                            if (fromFile) {
                                 Log.i(EXP_TAG, String.format(Locale.US,
                                         "session configured: type=0x%x preview=%s still=%s fmt=0x%x usage=%s maxImages=%d raw=%b extraYuv=%s",
                                         sessionType, ps, stillSize, stillFormat,
@@ -322,6 +377,8 @@ final class CameraController {
         if (lens.hasContinuousAf) {
             preview.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
         }
+        if (lens.zoomRange != null) preview.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
+        applyManual(preview, true);
         if (!exp.preview.isEmpty()) {
             List<String> errors = new ArrayList<>();
             Experiment.apply(preview, exp.preview, errors);
@@ -329,6 +386,58 @@ final class CameraController {
         }
         setState(PREVIEW);
         repeat();
+    }
+
+    private boolean manualShutter() {
+        return mode == Mode.PRO && !fromFile && manualExposureNs != null;
+    }
+
+    /**
+     * MIUI's Pro algorithm (miui-hal-spec.md 3.6): ISO through the Qualcomm priority keys (never
+     * SENSOR_SENSITIVITY, which caps at 2000), exposure through CONTROL_MODE=OFF + exposure time,
+     * and exposure priority with auto ISO. The preview clamps exposure to 125 ms and raises a manual
+     * ISO to keep roughly the same brightness.
+     */
+    private void applyManual(CaptureRequest.Builder b, boolean forPreview) {
+        if (mode != Mode.PRO || fromFile) return;
+        Integer iso = manualIso;
+        Long exposure = manualExposureNs;
+        if (forPreview && exposure != null && exposure > PREVIEW_MAX_EXPOSURE_NS) {
+            if (iso != null) iso = (int) Math.min(6400, iso * (double) exposure / PREVIEW_MAX_EXPOSURE_NS);
+            exposure = PREVIEW_MAX_EXPOSURE_NS;
+        }
+        int select = 0;
+        long priority = 0;
+        Integer isoValue = null;
+        if (iso != null) {
+            priority = isoPriorityCode(iso);
+            if (priority == 8) isoValue = iso;
+        } else if (exposure != null) {
+            select = 1;
+            priority = exposure;
+        }
+        try {
+            b.set(QTI_SELECT_PRIORITY, select);
+            b.set(QTI_ISO_EXP_PRIORITY, priority);
+            b.set(QTI_ISO_VALUE, isoValue);
+        } catch (IllegalArgumentException e) {
+            Log.w(TAG, "ISO/exposure priority keys not supported", e);
+        }
+        b.set(CaptureRequest.CONTROL_MODE, exposure != null ? CaptureRequest.CONTROL_MODE_OFF : CaptureRequest.CONTROL_MODE_AUTO);
+        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure);
+    }
+
+    /** Qualcomm iso_exp_priority codes: 2..7 = ISO 100..3200, 8 = the value in use_iso_value. */
+    private static long isoPriorityCode(int iso) {
+        switch (iso) {
+            case 100: return 2;
+            case 200: return 3;
+            case 400: return 4;
+            case 800: return 5;
+            case 1600: return 6;
+            case 3200: return 7;
+            default: return 8;
+        }
     }
 
     private void logErrors(String where, List<String> errors) {
@@ -410,7 +519,7 @@ final class CameraController {
             case PREVIEW:
                 if (r instanceof TotalCaptureResult) {
                     frames++;
-                    if (!dumpedPreview && frames > 10) {
+                    if (fromFile && !dumpedPreview && frames > 10) {
                         // What the HAL reports by default, once per session (after 3A settles a little).
                         dumpedPreview = true;
                         dumpVendorKeys("preview[" + lens.id + "]", r);
@@ -476,18 +585,28 @@ final class CameraController {
         b.set(CaptureRequest.CONTROL_AE_REGIONS, preview.get(CaptureRequest.CONTROL_AE_REGIONS));
         b.set(CaptureRequest.JPEG_ORIENTATION, shotOrientation);
         b.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
+        if (lens.zoomRange != null) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
+        applyManual(b, false);
         if (!exp.still.isEmpty()) {
             List<String> errors = new ArrayList<>();
             Experiment.apply(b, exp.still, errors);
             logErrors("still", errors);
         }
         stillRequestedNs = SystemClock.elapsedRealtimeNanos();
-        final boolean logStill = !exp.isEmpty();
+        final boolean logStill = fromFile;
+        String busy = fromFile ? null : mode.busyText();
+        if (busy == null && manualExposureNs != null && manualShutter() && manualExposureNs >= 1_000_000_000L) {
+            busy = String.format(Locale.US, "Exposing %.0f s…", manualExposureNs / 1e9);
+        }
+        if (busy != null) listener.onBusy(busy);
         capture(b.build(), new CameraCaptureSession.CaptureCallback() {
             @Override public void onCaptureStarted(CameraCaptureSession s, CaptureRequest r, long ts, long frame) {
                 listener.onShutter();
             }
             @Override public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult result) {
+                Log.i(TAG, String.format(Locale.US, "%s still on camera %s: result after %d ms, ISO %s, %s ns",
+                        mode.label, lens.id, (SystemClock.elapsedRealtimeNanos() - stillRequestedNs) / 1_000_000,
+                        result.get(CaptureResult.SENSOR_SENSITIVITY), result.get(CaptureResult.SENSOR_EXPOSURE_TIME)));
                 if (logStill) {
                     Log.i(EXP_TAG, String.format(Locale.US, "still result after %d ms: ISO %s exp %s ns frame %s ns boost %s",
                             (SystemClock.elapsedRealtimeNanos() - stillRequestedNs) / 1_000_000,
@@ -523,13 +642,13 @@ final class CameraController {
     private void onStill(ImageReader r) {
         try (Image img = r.acquireNextImage()) {
             if (img == null) return;
-            if (!exp.isEmpty()) {
+            if (fromFile) {
                 Log.i(EXP_TAG, String.format(Locale.US, "still image %dx%d fmt=0x%x after %d ms",
                         img.getWidth(), img.getHeight(), img.getFormat(),
                         (SystemClock.elapsedRealtimeNanos() - stillRequestedNs) / 1_000_000));
             }
             if (img.getFormat() == ImageFormat.YUV_420_888) {
-                saver.saveYuvAsJpeg(toNv21(img), img.getWidth(), img.getHeight(), shotOrientation);
+                saver.saveYuvAsJpeg(toNv21(img, exp.swapChroma), img.getWidth(), img.getHeight(), shotOrientation);
                 return;
             }
             ByteBuffer buf = img.getPlanes()[0].getBuffer();
@@ -542,8 +661,11 @@ final class CameraController {
         }
     }
 
-    /** Packs a YUV_420_888 image into NV21 (Y plane, then interleaved V/U), honouring strides. */
-    private static byte[] toNv21(Image img) {
+    /**
+     * Packs a YUV_420_888 image into NV21 (Y plane, then interleaved V/U), honouring strides.
+     * {@code swapChroma} corrects HAL output whose Cb and Cr planes are exchanged.
+     */
+    private static byte[] toNv21(Image img, boolean swapChroma) {
         int w = img.getWidth(), h = img.getHeight();
         byte[] out = new byte[w * h * 3 / 2];
         Image.Plane[] p = img.getPlanes();
@@ -554,6 +676,7 @@ final class CameraController {
             y.get(out, row * w, w);
         }
         ByteBuffer u = p[1].getBuffer(), v = p[2].getBuffer();
+        if (swapChroma) { ByteBuffer t = u; u = v; v = t; }
         int uvRow = p[1].getRowStride(), uvPix = p[1].getPixelStride();
         int o = w * h;
         for (int row = 0; row < h / 2; row++) {
@@ -599,8 +722,12 @@ final class CameraController {
         String shutter = exp == null ? "?" : exp >= 500_000_000L
                 ? String.format(Locale.US, "%.1fs", exp / 1e9)
                 : "1/" + Math.round(1e9 / exp);
-        return String.format(Locale.US, "%s · id %s · ISO %s · %s%s",
-                lens.label, lens.id, iso == null ? "?" : iso, shutter,
+        Float z = r.get(CaptureResult.CONTROL_ZOOM_RATIO);
+        String where = lens.logical
+                ? String.format(Locale.US, "%.1f×", z != null ? z : zoom)
+                : lens.label;
+        return String.format(Locale.US, "%s %s · id %s · ISO %s · %s%s",
+                fromFile ? "Exp" : mode.label, where, lens.id, iso == null ? "?" : iso, shutter,
                 fd == null || !lens.hasAf ? "" : String.format(Locale.US, " · %.0fcm", fd > 0 ? 100 / fd : 999));
     }
 

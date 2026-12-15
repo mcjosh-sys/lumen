@@ -7,6 +7,7 @@ import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CameraMetadata;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.util.Range;
 import android.util.Size;
 import android.util.SizeF;
 
@@ -39,6 +40,8 @@ final class Lens {
     final int maxAfRegions, maxAeRegions;
     final Size previewSize, jpegSize, rawSize;
     final Size[] highResJpeg;
+    /** CONTROL_ZOOM_RATIO range, or null when the camera has none. */
+    final Range<Float> zoomRange;
     String label = "";
 
     private Lens(String id, CameraCharacteristics c, boolean listed) {
@@ -71,9 +74,16 @@ final class Lens {
         rawSize = rawCapable && map != null ? largest(map.getOutputSizes(ImageFormat.RAW_SENSOR)) : null;
         highResJpeg = map == null ? null : map.getHighResolutionOutputSizes(ImageFormat.JPEG);
         previewSize = choosePreview(map == null ? null : map.getOutputSizes(SurfaceTexture.class), jpegSize);
+        zoomRange = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
     }
 
     boolean isFront() { return facing == CameraMetadata.LENS_FACING_FRONT; }
+
+    /** True for a logical back camera that zooms out below 1× (MIUI's SAT camera: ultrawide + wide). */
+    boolean isWideZoomLogical() {
+        return logical && !isFront() && zoomRange != null && zoomRange.getLower() < 0.99f
+                && jpegSize != null && previewSize != null;
+    }
 
     float megapixels() { return pixelArray == null ? 0 : pixelArray.getWidth() * (float) pixelArray.getHeight() / 1e6f; }
 
@@ -128,11 +138,11 @@ final class Lens {
 
     String describe() {
         return String.format(Locale.US,
-                "id %s%s%s %s  %s  f=%.2fmm (~%.0fmm eq) f/%.2f  %.1fMP %s  jpeg %s  raw %s  preview %s  AF %s minFocus %.1fdpt%s",
+                "id %s%s%s %s  %s  f=%.2fmm (~%.0fmm eq) f/%.2f  %.1fMP %s  jpeg %s  raw %s  preview %s  AF %s minFocus %.1fdpt  zoom %s%s",
                 id, listed ? "" : " [hidden]", logical ? " [logical]" : "",
                 isFront() ? "front" : "back", label.isEmpty() ? "-" : label,
                 focal, eqFocal, aperture, megapixels(), pixelArray, jpegSize, rawSize, previewSize,
-                hasAf ? "yes" : "no", minFocusDiopters,
+                hasAf ? "yes" : "no", minFocusDiopters, zoomRange,
                 highResJpeg != null && highResJpeg.length > 0 ? "  highRes " + Arrays.toString(highResJpeg) : "");
     }
 

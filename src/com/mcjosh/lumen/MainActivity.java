@@ -9,6 +9,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.SurfaceTexture;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.camera2.CameraManager;
 import android.media.MediaActionSound;
@@ -21,6 +22,7 @@ import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.OrientationEventListener;
+import android.view.ScaleGestureDetector;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
@@ -33,27 +35,63 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 public class MainActivity extends Activity implements CameraController.Listener, MediaSaver.Callback {
     private static final int REQ_CAMERA = 1;
 
+    /** Zoom chips on the logical back camera (kept only if inside its zoom range). */
+    private static final float[] ZOOM_PRESETS = { 0.6f, 1f, 2f, 5f };
+    private static final int[] ISO_VALUES = { 50, 100, 200, 400, 800, 1600, 3200, 6400 };
+    private static final long[] SHUTTER_NS = {
+            250_000L, 500_000L, 1_000_000L, 2_000_000L, 4_000_000L, 8_000_000L, 16_666_667L, 33_333_333L,
+            66_666_667L, 125_000_000L, 250_000_000L, 500_000_000L, 1_000_000_000L, 2_000_000_000L,
+            4_000_000_000L, 8_000_000_000L, 15_000_000_000L, 30_000_000_000L };
+
+    /** One chip in the lens row: a camera plus the zoom ratio to use on it. */
+    private static final class Choice {
+        final Lens lens;
+        final float zoom;
+        final String label;
+
+        Choice(Lens lens, float zoom, String label) {
+            this.lens = lens;
+            this.zoom = zoom;
+            this.label = label;
+        }
+    }
+
     private TextureView preview;
-    private View focusRing, topBar, bottomBar;
-    private TextView info, rawToggle;
-    private LinearLayout lensRow;
+    private View focusRing, topBar, bottomBar, shutter;
+    private TextView info, rawToggle, busyView;
+    private LinearLayout lensRow, modeRow;
     private ImageView thumb;
 
     private CameraManager manager;
     private CameraController camera;
+    private MediaSaver saver;
     private SharedPreferences prefs;
     private MediaActionSound sound;
     private OrientationEventListener orientation;
+    private File experimentFile;
 
-    private List<Lens> allLenses, lenses;
+    private List<Lens> allLenses, physical;
+    private Lens sat;              // logical ultrawide+wide camera (MIUI's SAT), or null
+    private Lens mainBack;         // the 1× physical back camera
     private Lens current;
+    private Mode mode = Mode.PHOTO;
+    private float zoom = 1f;
+    private final List<Choice> choices = new ArrayList<>();
+    private Integer proIso;        // null = auto
+    private Long proExposureNs;    // null = auto
+    private String picker;         // Pro: null, "iso" or "shutter"
+    private boolean opened;        // camera opened since the last onResume
+    private boolean busy;
+    private boolean pinnedLens;    // camera chosen by an experiment file; not saved as the user's lens
     private Uri lastUri;
-    private boolean pinnedLens;   // camera chosen by an experiment file; not saved as the user's lens
 
     @Override
     protected void onCreate(Bundle state) {
@@ -63,15 +101,24 @@ public class MainActivity extends Activity implements CameraController.Listener,
         focusRing = findViewById(R.id.focus_ring);
         topBar = findViewById(R.id.top_bar);
         bottomBar = findViewById(R.id.bottom_bar);
+        shutter = findViewById(R.id.shutter);
         info = findViewById(R.id.info);
         rawToggle = findViewById(R.id.raw);
+        busyView = findViewById(R.id.busy);
         lensRow = findViewById(R.id.lens_row);
+        modeRow = findViewById(R.id.mode_row);
         thumb = findViewById(R.id.thumb);
 
         prefs = getSharedPreferences("lumen", MODE_PRIVATE);
+        try {
+            mode = Mode.valueOf(prefs.getString("mode", Mode.PHOTO.name()));
+        } catch (IllegalArgumentException e) {
+            mode = Mode.PHOTO;
+        }
         manager = getSystemService(CameraManager.class);
-        camera = new CameraController(manager, this, new MediaSaver(getContentResolver(), this),
-                new java.io.File(getExternalFilesDir(null), "experiment.txt"));
+        experimentFile = new File(getExternalFilesDir(null), "experiment.txt");
+        saver = new MediaSaver(getContentResolver(), this);
+        camera = new CameraController(manager, this, saver, experimentFile);
         sound = new MediaActionSound();
         sound.load(MediaActionSound.SHUTTER_CLICK);
         orientation = new OrientationEventListener(this) {
@@ -86,7 +133,7 @@ public class MainActivity extends Activity implements CameraController.Listener,
         });
 
         preview.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
-            @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) { openCurrent(); }
+            @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) { openInitial(); }
             @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) { }
             @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) { return true; }
             @Override public void onSurfaceTextureUpdated(SurfaceTexture st) { }
@@ -105,9 +152,23 @@ public class MainActivity extends Activity implements CameraController.Listener,
                 toast("Auto focus");
             }
         });
-        preview.setOnTouchListener((v, e) -> gestures.onTouchEvent(e));
+        ScaleGestureDetector pinch = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override public boolean onScale(ScaleGestureDetector d) {
+                if (!canZoom()) return false;
+                zoom = clampZoom(zoom * d.getScaleFactor());
+                camera.setZoom(zoom);
+                refreshChips();
+                return true;
+            }
+        });
+        preview.setOnTouchListener((v, e) -> {
+            pinch.onTouchEvent(e);
+            if (!pinch.isInProgress()) gestures.onTouchEvent(e);
+            return true;
+        });
 
-        findViewById(R.id.shutter).setOnClickListener(v -> {
+        shutter.setOnClickListener(v -> {
+            if (busy) return;
             v.animate().scaleX(0.88f).scaleY(0.88f).setDuration(70)
                     .withEndAction(() -> v.animate().scaleX(1).scaleY(1).setDuration(90)).start();
             camera.takePicture();
@@ -117,7 +178,6 @@ public class MainActivity extends Activity implements CameraController.Listener,
             prefs.edit().putBoolean("raw", on).apply();
             updateRawToggle();
             camera.setRaw(on);
-            if (on && current != null && current.rawSize == null) toast("This lens has no RAW output");
         });
         thumb.setOnClickListener(v -> {
             if (lastUri == null) return;
@@ -129,7 +189,6 @@ public class MainActivity extends Activity implements CameraController.Listener,
             }
         });
         info.setOnLongClickListener(v -> { showDiagnostics(); return true; });
-        updateRawToggle();
     }
 
     @Override
@@ -138,10 +197,11 @@ public class MainActivity extends Activity implements CameraController.Listener,
         hideSystemBars();
         camera.start();
         orientation.enable();
+        if (lastUri == null) loadLastThumbnail();
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[] { Manifest.permission.CAMERA }, REQ_CAMERA);
         } else {
-            openCurrent();
+            openInitial();
         }
     }
 
@@ -149,6 +209,8 @@ public class MainActivity extends Activity implements CameraController.Listener,
     protected void onPause() {
         orientation.disable();
         camera.stop();
+        opened = false;
+        setBusy(null);
         super.onPause();
     }
 
@@ -167,63 +229,215 @@ public class MainActivity extends Activity implements CameraController.Listener,
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
         if (code != REQ_CAMERA) return;
-        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) openCurrent();
+        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) openInitial();
         else info.setText("Camera permission is required");
     }
 
-    // ---------------------------------------------------------------- lenses
+    // ---------------------------------------------------------------- cameras and modes
 
-    private void openCurrent() {
-        if (!preview.isAvailable()) return;
+    /** First open after resume; both the surface callback and onResume lead here, only one opens. */
+    private void openInitial() {
+        if (opened || !preview.isAvailable()) return;
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return;
-        if (lenses == null) {
-            allLenses = Lens.probe(manager);
-            lenses = Lens.selectable(allLenses);
-            for (Lens l : allLenses) Log.i(CameraController.TAG, l.describe());
-            buildLensRow();
-        }
-        if (lenses.isEmpty()) { info.setText("No usable camera found"); return; }
+        if (allLenses == null) discoverLenses();
+        if (physical.isEmpty()) { info.setText("No usable camera found"); return; }
+        if (mode.needsMainCamera() && mainBack == null) mode = Mode.PHOTO;
+        buildModeRow();
         // A developer experiment may pin the camera id (any probed id, including logical ones).
-        Experiment pinned = Experiment.load(new java.io.File(getExternalFilesDir(null), "experiment.txt"));
+        Experiment pinned = Experiment.load(experimentFile);
         pinnedLens = false;
         if (pinned.cameraId != null) {
-            for (Lens l : allLenses) if (l.id.equals(pinned.cameraId)) { current = l; pinnedLens = true; }
+            for (Lens l : allLenses) {
+                if (l.id.equals(pinned.cameraId)) {
+                    pinnedLens = true;
+                    open(l, 1f);
+                    return;
+                }
+            }
         }
-        if (current == null) {
-            String saved = prefs.getString("lens", "0");
-            for (Lens l : lenses) if (l.id.equals(saved)) current = l;
-            if (current == null) current = lenses.get(0).isFront() || lenses.size() == 1 ? lenses.get(0) : mainLens();
-        }
-        selectLens(current);
+        openForMode();
     }
 
-    private Lens mainLens() {
-        for (Lens l : lenses) if ("1×".equals(l.label)) return l;
-        return lenses.get(0);
+    private void discoverLenses() {
+        allLenses = Lens.probe(manager);
+        physical = Lens.selectable(allLenses);
+        for (Lens l : allLenses) Log.i(CameraController.TAG, l.describe());
+        sat = null;
+        for (Lens l : allLenses) if (l.isWideZoomLogical()) { sat = l; break; }
+        mainBack = null;
+        for (Lens l : physical) if ("1×".equals(l.label)) mainBack = l;
     }
 
-    private void selectLens(Lens l) {
+    private void openForMode() {
+        if (mode == Mode.PHOTO) open(photoLens(), 1f);
+        else open(mainBack, 1f);
+    }
+
+    /** The user's Photo-mode camera: the SAT camera by default, else a saved physical lens. */
+    private Lens photoLens() {
+        String saved = prefs.getString("photoLens", null);
+        for (Choice c : photoChoices()) if (c.lens.id.equals(saved)) return c.lens;
+        if (sat != null) return sat;
+        return mainBack != null ? mainBack : physical.get(0);
+    }
+
+    private void open(Lens l, float z) {
         current = l;
-        if (!pinnedLens) prefs.edit().putString("lens", l.id).apply();
-        for (int i = 0; i < lensRow.getChildCount(); i++) styleChip((TextView) lensRow.getChildAt(i), lenses.get(i) == l);
+        zoom = clampZoom(z);
+        picker = null;
         focusRing.setVisibility(View.INVISIBLE);
-        camera.open(l, preview.getSurfaceTexture(), prefs.getBoolean("raw", false));
+        buildLensRow();
+        updateRawToggle();
+        camera.open(l, mode, preview.getSurfaceTexture(), prefs.getBoolean("raw", false), zoom);
+        camera.setManual(proIso, proExposureNs);
+        opened = true;
+    }
+
+    private void setMode(Mode m) {
+        if (busy || m == mode) return;
+        mode = m;
+        prefs.edit().putString("mode", m.name()).apply();
+        buildModeRow();
+        pinnedLens = false;
+        openForMode();
+    }
+
+    private void choose(Choice c) {
+        if (busy) return;
+        pinnedLens = false;
+        if (mode == Mode.PHOTO) prefs.edit().putString("photoLens", c.lens.id).apply();
+        if (c.lens == current && c.lens.zoomRange != null) {
+            zoom = clampZoom(c.zoom);
+            camera.setZoom(zoom);
+            refreshChips();
+        } else {
+            open(c.lens, c.zoom);
+        }
+    }
+
+    private boolean canZoom() {
+        return mode == Mode.PHOTO && current != null && current.logical && current.zoomRange != null && !busy;
+    }
+
+    private float clampZoom(float z) {
+        if (current == null || current.zoomRange == null) return 1f;
+        return Math.max(current.zoomRange.getLower(), Math.min(current.zoomRange.getUpper(), z));
+    }
+
+    private List<Choice> photoChoices() {
+        List<Choice> out = new ArrayList<>();
+        if (sat != null) {
+            for (float z : ZOOM_PRESETS) {
+                if (z >= sat.zoomRange.getLower() - 0.01f && z <= sat.zoomRange.getUpper() + 0.01f) {
+                    out.add(new Choice(sat, z, zoomLabel(z)));
+                }
+            }
+            for (Lens l : physical) if (l.isFront() || "Macro".equals(l.label)) out.add(new Choice(l, 1f, l.label));
+        } else {
+            for (Lens l : physical) out.add(new Choice(l, 1f, l.label));
+        }
+        return out;
+    }
+
+    private static String zoomLabel(float z) {
+        return z < 0.99f || Math.abs(z - Math.round(z)) > 0.05f
+                ? String.format(Locale.US, "%.1f×", z)
+                : String.format(Locale.US, "%d×", Math.round(z));
+    }
+
+    // ---------------------------------------------------------------- rows
+
+    private void buildModeRow() {
+        modeRow.removeAllViews();
+        for (Mode m : Mode.values()) {
+            if (m.needsMainCamera() && mainBack == null) continue;
+            TextView t = new TextView(this);
+            t.setText(m.label.toUpperCase(Locale.US));
+            t.setGravity(Gravity.CENTER);
+            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            t.setLetterSpacing(0.08f);
+            t.setPadding(dp(14), 0, dp(14), 0);
+            boolean on = m == mode;
+            t.setTextColor(on ? 0xFFFFD54F : 0xB3FFFFFF);
+            t.setTypeface(Typeface.DEFAULT, on ? Typeface.BOLD : Typeface.NORMAL);
+            t.setOnClickListener(v -> setMode(m));
+            modeRow.addView(t, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
     }
 
     private void buildLensRow() {
         lensRow.removeAllViews();
-        for (Lens l : lenses) {
-            TextView chip = new TextView(this);
-            chip.setText(l.label);
-            chip.setGravity(Gravity.CENTER);
-            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            chip.setMinWidth(dp(48));
-            chip.setPadding(dp(12), 0, dp(12), 0);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
-            lp.setMargins(dp(6), 0, dp(6), 0);
-            chip.setOnClickListener(v -> { if (l != current) { pinnedLens = false; selectLens(l); } });
-            lensRow.addView(chip, lp);
+        choices.clear();
+        if (mode == Mode.PHOTO && !pinnedLens) {
+            choices.addAll(photoChoices());
+            for (Choice c : choices) addChip(c.label, false, v -> choose(c));
+            refreshChips();
+        } else if (mode == Mode.PRO && !pinnedLens) {
+            buildProRow();
         }
+    }
+
+    private void buildProRow() {
+        if ("iso".equals(picker)) {
+            addChip("Auto", proIso == null, v -> setPro(null, proExposureNs));
+            for (int iso : ISO_VALUES) addChip(String.valueOf(iso), proIso != null && proIso == iso, v -> setPro(iso, proExposureNs));
+        } else if ("shutter".equals(picker)) {
+            addChip("Auto", proExposureNs == null, v -> setPro(proIso, null));
+            for (long ns : SHUTTER_NS) {
+                addChip(shutterLabel(ns), proExposureNs != null && proExposureNs == ns, v -> setPro(proIso, ns));
+            }
+        } else {
+            addChip("ISO " + (proIso == null ? "Auto" : proIso), proIso != null, v -> { picker = "iso"; buildLensRow(); });
+            addChip("S " + (proExposureNs == null ? "Auto" : shutterLabel(proExposureNs)), proExposureNs != null,
+                    v -> { picker = "shutter"; buildLensRow(); });
+        }
+    }
+
+    private void setPro(Integer iso, Long exposureNs) {
+        proIso = iso;
+        proExposureNs = exposureNs;
+        picker = null;
+        camera.setManual(iso, exposureNs);
+        buildLensRow();
+    }
+
+    private static String shutterLabel(long ns) {
+        if (ns >= 1_000_000_000L) return String.format(Locale.US, "%ds", ns / 1_000_000_000L);
+        return "1/" + Math.round(1e9 / ns);
+    }
+
+    /** Highlights the Photo chip for the current camera/zoom; the active zoom chip shows the exact ratio. */
+    private void refreshChips() {
+        if (choices.size() != lensRow.getChildCount()) return;
+        int selected = -1;
+        double best = Double.MAX_VALUE;
+        for (int i = 0; i < choices.size(); i++) {
+            Choice c = choices.get(i);
+            if (c.lens != current) continue;
+            double d = c.lens.zoomRange == null ? 0 : Math.abs(Math.log(zoom / c.zoom));
+            if (d < best) { best = d; selected = i; }
+        }
+        for (int i = 0; i < choices.size(); i++) {
+            Choice c = choices.get(i);
+            TextView chip = (TextView) lensRow.getChildAt(i);
+            boolean on = i == selected;
+            chip.setText(on && c.lens.zoomRange != null && c.lens.logical ? zoomLabel(zoom) : c.label);
+            styleChip(chip, on);
+        }
+    }
+
+    private void addChip(String label, boolean selected, View.OnClickListener click) {
+        TextView chip = new TextView(this);
+        chip.setText(label);
+        chip.setGravity(Gravity.CENTER);
+        chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        chip.setMinWidth(dp(48));
+        chip.setPadding(dp(12), 0, dp(12), 0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+        lp.setMargins(dp(5), 0, dp(5), 0);
+        chip.setOnClickListener(click);
+        styleChip(chip, selected);
+        lensRow.addView(chip, lp);
     }
 
     private void styleChip(TextView chip, boolean selected) {
@@ -235,12 +449,34 @@ public class MainActivity extends Activity implements CameraController.Listener,
     }
 
     private void updateRawToggle() {
+        boolean available = current != null && current.rawSize != null && (pinnedLens || mode.allowsRaw(current));
+        rawToggle.setVisibility(available ? View.VISIBLE : View.GONE);
         boolean on = prefs.getBoolean("raw", false);
         rawToggle.setTextColor(on ? Color.BLACK : Color.WHITE);
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(16));
         bg.setColor(on ? 0xFFFFD54F : 0x40FFFFFF);
         rawToggle.setBackground(bg);
+    }
+
+    private void setBusy(String text) {
+        busy = text != null;
+        busyView.setText(text);
+        busyView.setVisibility(busy ? View.VISIBLE : View.GONE);
+        shutter.setAlpha(busy ? 0.4f : 1f);
+    }
+
+    private void loadLastThumbnail() {
+        new Thread(() -> {
+            Uri uri = saver.latestPhoto();
+            Bitmap bmp = uri == null ? null : saver.loadThumbnail(uri);
+            if (bmp == null) return;
+            runOnUiThread(() -> {
+                if (lastUri != null) return;
+                lastUri = uri;
+                thumb.setImageBitmap(bmp);
+            });
+        }, "thumbnail").start();
     }
 
     private void showDiagnostics() {
@@ -250,7 +486,7 @@ public class MainActivity extends Activity implements CameraController.Listener,
         TextView tv = new TextView(this);
         tv.setText(sb);
         tv.setTextIsSelectable(true);
-        tv.setTypeface(android.graphics.Typeface.MONOSPACE);
+        tv.setTypeface(Typeface.MONOSPACE);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         tv.setPadding(dp(16), dp(12), dp(16), dp(12));
         ScrollView sv = new ScrollView(this);
@@ -294,14 +530,23 @@ public class MainActivity extends Activity implements CameraController.Listener,
     }
 
     @Override
+    public void onBusy(String text) {
+        runOnUiThread(() -> setBusy(text));
+    }
+
+    @Override
     public void onError(String message) {
         Log.e(CameraController.TAG, message);
-        runOnUiThread(() -> toast(message));
+        runOnUiThread(() -> {
+            setBusy(null);
+            toast(message);
+        });
     }
 
     @Override
     public void onSaved(Uri uri, Bitmap thumbnail) {
         runOnUiThread(() -> {
+            setBusy(null);
             lastUri = uri;
             if (thumbnail != null) thumb.setImageBitmap(thumbnail);
         });
