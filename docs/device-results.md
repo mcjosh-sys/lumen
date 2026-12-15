@@ -59,6 +59,13 @@ All accepted with `xiaomi.app.module` as session param + on every request; modul
 - Sensor modes (org.quic.camera2.sensormode.info.SensorModeTable): 0 12000x9000@10, 1 4000x3000@30,
   2 4000x2252@30, 3 4000x2252@60, 4 1920x1080@120, 5 1920x1080@240.
 - Low light: remosaic output is very noisy (expected for Quad Bayer); use it in good light only.
+- In the app (108MP mode, 2026-12-15): HAL result after 1.4 s (ISO 803, 1/33 s indoors), 12000x9000
+  JPEG of 19.7 MB. The colour-shading error shows as blocky purple/grey patches (~250 px cells) in
+  the corners of a flat wall. Memory: the 162 MB NV21 copy plus the Image plus the JPEG encode made
+  the low-memory killer drop three cached apps (MemAvailable ~2 GB of 11 GB).
+- Leaving the app right after a 108MP session: onPause blocked ~0.6 s in device.close()
+  ("Activity pause timeout"); the camera thread had quit before CameraDevice.onClosed was posted
+  ("sending message to a Handler on a dead thread"). Harmless today; fix in roadmap 1.9.
 
 ## MFNR (HAL hardware multi-frame) — WORKS on logical camera 4 only
 - Camera **4** (logical SAT), op 0x8001, module 163 (session + all requests),
@@ -113,4 +120,29 @@ All accepted with `xiaomi.app.module` as session param + on every request; modul
   with `use_iso_exp_priority`=7 → ISO 3200 (boost 160); 8 + `use_iso_value` (int)=6400 → boost 320.
 - Standard `CONTROL_AE_MODE`=OFF + `SENSOR_SENSITIVITY`=6400 gives the same brightness as QTI 6400
   (mean 42.3 vs 41.9; 3200 → 21.0).
-- Untested: 30 s and the 51.7 s maximum.
+- Untested: the 51.7 s maximum.
+
+### Pro mode in the app (2026-12-15, Lumen 1b97845)
+| Setting | Preview (status line) | Still result | Shot time |
+|---|---|---|---|
+| ISO auto, shutter auto | ISO 1360, 1/20 | ISO 1307, 50 ms | 0.53 s |
+| ISO 400, shutter auto | ISO 400, 1/13 | ISO 400, 80 ms | 0.70 s |
+| ISO 400, 1/4 s | ISO 800, 1/8 (clamped, ISO scaled) | ISO 400, 250 ms | 1.23 s |
+| ISO 50, 2 s | ISO 800, 1/8 | ISO 50, 2 s | 2.99 s |
+| ISO 50, 30 s | ISO 800, 1/8 (ISO clamp 6400 not hit) | ISO 50, 30 s | 31.0 s |
+| ISO auto, 1/250 | ISO 2000, 1/250 | ISO 2000, 4 ms | 0.41 s |
+- Every manual value is honoured exactly. The 125 ms preview clamp and ISO scaling work. The 30 s
+  exposure completes without a HAL timeout; the busy overlay ("Exposing 30 s…") shows for its length.
+- With CONTROL_MODE=OFF (manual shutter), tap-to-focus still moves the lens (114 cm → 97 cm on a
+  nearer target) and AWB still adapts: the CamX 3A keeps AF/AWB running, unlike AOSP semantics.
+- **ISO priority underexposes in dim light**: auto shutter stops at ~83 ms because camera 0's
+  slowest AE target FPS range is 12 fps (`aeAvailableTargetFpsRanges` = [12,12] [15,15] [30,30]
+  [12,30], dump:128-130). ISO 400 indoors came out ~1 stop dark.
+- **Shutter priority auto ISO stops at 2000** (the analog maximum; no digital boost in auto). At
+  1/250 indoors it needed ~ISO 16000, so the shot was ~3 stops dark. Fix for both: meter ourselves
+  (from the last auto ISO × exposure product or preview luma) and send the computed value through
+  the manual path, which reaches ISO 6400 and 30 s+.
+- RAW in Pro: one shutter press saves DNG + JPEG. DNG 4000x3000, 16-bit container of 10-bit data
+  (white 1023, black 64), CFA GRBG, ISO/exposure, ColorMatrix1/2 + ForwardMatrix, AsShotNeutral,
+  NoiseProfile and a lens-shading GainMap in OpcodeList2. Software tag carries the spoofed MIUI
+  fingerprint (V816.0.22.0.UKDMIXM).
