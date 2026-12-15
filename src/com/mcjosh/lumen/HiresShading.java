@@ -3,22 +3,31 @@ package com.mcjosh.lumen;
 import java.util.stream.IntStream;
 
 /**
- * Colour (and part of the brightness) shading fix for the 108MP remosaic still of vili camera 0.
- * The HAL's full-resolution path leaves corners too red at the bottom and top-left, too green on
- * the right, and vignettes up to 0.7 EV more than the 12MP path (docs/device-results.md E25).
+ * Colour and vignetting fix for the 108MP remosaic still of vili camera 0. In dim, warm light the
+ * HAL's full-resolution path leaves the corners too red at the bottom and top-left, too green on
+ * the right and darker than its own 12MP path; in daylight the two paths agree
+ * (docs/device-results.md E25).
  *
  * <p>The gains were measured on a flat field: two 108MP shots against two 12MP shots of white
- * paper over the lens, room light (AsShotNeutral 0.69/1/0.49), 2026-12-15, fitted as a 17x13
- * bilinear grid whose nodes sit on the image edges (tools/calib: flatmap.py, maketable.py). Per
- * node, linear gains kR, kG, kB make the 108MP output match the 12MP output, normalised to the
- * central fifth of the frame, so the shot's own white balance and exposure are kept at the centre.
+ * paper over the lens, dim room light (AsShotNeutral 0.69/1/0.49; the 108MP shots at 1/14 s and
+ * ISO 800 plus boost, about 6000 in all: EV -0.5), 2026-12-15, fitted as a 17x13 bilinear grid
+ * whose nodes sit on the image edges (tools/calib: flatmap.py, maketable.py). Per node, linear
+ * gains kR, kG, kB make the 108MP output match the 12MP output, normalised to the central fifth
+ * of the frame. Colour (kR/kG, kB/kG) is applied fully; brightness (kG) only at
+ * {@link #LUMA_STRENGTH} in log terms, at most {@link #MAX_LUMA_GAIN}: on the flat field the light
+ * falls off with position, so its brightness gap mixes vignetting with the two paths' different
+ * tone curves, and a real scene in the same light shows about a quarter of it as positional.
+ *
+ * <p>The same flat field in daylight (AsShotNeutral 0.60/1/0.68, EV 7.3) needs no fix: there the
+ * table would add the error it removes in room light. {@link #weight} therefore scales the whole
+ * fix (in log terms) from 1 in conditions like the calibration to 0 in daylight, by white balance
+ * and by light level. Two lights cannot tell which of the two matters, so the weight is their
+ * product: deliberately conservative, since a fix where none is needed does more harm than a
+ * partial one.
  *
  * <p>The fix runs on the JFIF YCbCr frame (NV21) before the JPEG encode, in the gamma domain: a
- * linear gain k is applied as k^(1/2.2) to R'G'B'. Colour (kR/kG, kB/kG) is applied fully;
- * brightness (kG) at {@link #LUMA_STRENGTH} in log terms and at most {@link #MAX_LUMA_GAIN}: on a
- * real scene the full flat-field brightness gain overshoots the 12MP path, whose tone mapping
- * already lifts dark corners. Colour fades out as a pixel nears clipping so blown highlights stay
- * neutral. tools/calib/applyfix.py is the reference implementation of the same maths.
+ * linear gain k is applied as k^(1/2.2) to R'G'B'. Colour fades out as a pixel nears clipping, so
+ * blown highlights stay neutral. tools/calib/applyfix.py is the reference implementation.
  */
 final class HiresShading {
     private HiresShading() { }
@@ -26,11 +35,26 @@ final class HiresShading {
     /** The output this table was measured on. */
     static final int WIDTH = 12000, HEIGHT = 9000;
 
-    static final float LUMA_STRENGTH = 0.5f;
+    /**
+     * Brightness share of the flat-field gain (log terms, at weight 1). In a busy room-light scene
+     * against the 12MP path the flat-field brightness pattern shows with a coefficient of
+     * 0.22-0.35, and that scene's weight is 0.84 (E25); erring low keeps corner noise down.
+     */
+    static final float LUMA_STRENGTH = 0.3f;
     static final float MAX_LUMA_GAIN = 2f;
     static final float GAMMA = 2.2f;
     /** Colour correction is full up to this R'G'B' maximum and gone at FADE_HI. */
     static final float FADE_LO = 215f, FADE_HI = 250f;
+
+    /**
+     * White balance, as ln(gainR / gainB) of the still's COLOR_CORRECTION_GAINS: the calibration's
+     * room light (full fix) and daylight (no fix). Warmer light has the lower value.
+     */
+    static final float WB_ROOM = -0.33f, WB_DAYLIGHT = 0.13f;
+    /** Light level as the still's EV at ISO 100: the calibration's room light and daylight. */
+    static final float EV_ROOM = -0.5f, EV_DAYLIGHT = 7.3f;
+    /** Below this weight the fix is skipped. */
+    static final float MIN_WEIGHT = 0.02f;
 
     static final int GX = 17, GY = 13;
     private static final float[] K_R = {
@@ -79,16 +103,36 @@ final class HiresShading {
             1.5210f, 1.2816f, 1.1183f, 1.1141f, 1.1005f, 1.0415f, 1.1018f, 1.0843f, 1.0111f, 1.1233f, 1.0417f, 1.2743f, 1.1708f, 1.3537f, 1.3633f, 1.6645f, 2.2626f,
     };
 
-    /** Per node, gamma-domain: brightness gain and the R/G, B/G colour gains. */
-    private static final float[] S_G = new float[GX * GY], C_R = new float[GX * GY], C_B = new float[GX * GY];
+    /** Per node, gamma domain, at full weight: ln of the brightness and R/G, B/G colour gains. */
+    private static final float[] LN_G = new float[GX * GY], LN_R = new float[GX * GY], LN_B = new float[GX * GY];
 
     static {
         for (int i = 0; i < GX * GY; i++) {
-            double kg = K_G[i];
-            S_G[i] = (float) Math.pow(Math.min(kg, MAX_LUMA_GAIN), LUMA_STRENGTH / GAMMA);
-            C_R[i] = (float) Math.pow(K_R[i] / kg, 1 / GAMMA);
-            C_B[i] = (float) Math.pow(K_B[i] / kg, 1 / GAMMA);
+            LN_G[i] = (float) (LUMA_STRENGTH * Math.log(Math.min(K_G[i], MAX_LUMA_GAIN)) / GAMMA);
+            LN_R[i] = (float) (Math.log(K_R[i] / K_G[i]) / GAMMA);
+            LN_B[i] = (float) (Math.log(K_B[i] / K_G[i]) / GAMMA);
         }
+    }
+
+    /**
+     * How much of the fix a still needs, 0..1: the product of where its white balance and its
+     * light level sit between daylight (0) and the calibration's room light (1), each linear and
+     * clamped. {@code gainR}, {@code gainB}: COLOR_CORRECTION_GAINS; {@code ev100}: the scene's
+     * EV at ISO 100, log2(N^2 / t) - log2(ISO / 100). Missing (NaN), infinite or non-positive
+     * inputs give 0.
+     */
+    static float weight(float gainR, float gainB, float ev100) {
+        if (!(gainR > 0) || !(gainB > 0) || !Float.isFinite(gainR) || !Float.isFinite(gainB)
+                || !Float.isFinite(ev100)) {
+            return 0;
+        }
+        float wb = (float) Math.log(gainR / gainB);
+        return ramp(wb, WB_DAYLIGHT, WB_ROOM) * ramp(ev100, EV_DAYLIGHT, EV_ROOM);
+    }
+
+    /** 0 at {@code zeroAt}, 1 at {@code oneAt}, linear between, clamped outside. */
+    private static float ramp(float v, float zeroAt, float oneAt) {
+        return Math.min(1f, Math.max(0f, (v - zeroAt) / (oneAt - zeroAt)));
     }
 
     /** True when {@code w x h} is the output the table was measured on. */
@@ -97,11 +141,19 @@ final class HiresShading {
     }
 
     /**
-     * Corrects an NV21 frame in place (Y plane, then interleaved V/U at half resolution). The
-     * table is in normalised coordinates, so any even size works, but it only describes the
+     * Corrects an NV21 frame in place (Y plane, then interleaved V/U at half resolution) with the
+     * fix scaled to {@code weight} (see {@link #weight}; 1 is the calibration). The table is in
+     * normalised coordinates, so any even size works, but it only describes the
      * {@link #calibratedFor} output.
      */
-    static void apply(byte[] nv21, int w, int h) {
+    static void apply(byte[] nv21, int w, int h, float weight) {
+        // This shot's gamma-domain gains per node.
+        final float[] sGn = new float[GX * GY], cRn = new float[GX * GY], cBn = new float[GX * GY];
+        for (int i = 0; i < GX * GY; i++) {
+            sGn[i] = (float) Math.exp(weight * LN_G[i]);
+            cRn[i] = (float) Math.exp(weight * LN_R[i]);
+            cBn[i] = (float) Math.exp(weight * LN_B[i]);
+        }
         final int cw = w / 2, ch = h / 2;
         // Horizontal interpolation, shared by every row: node index and weight per chroma column.
         final int[] x0 = new int[cw];
@@ -112,10 +164,11 @@ final class HiresShading {
             x0[bx] = i;
             tx[bx] = fx - i;
         }
-        IntStream.range(0, ch).parallel().forEach(by -> correctRow(nv21, w, h, by, x0, tx));
+        IntStream.range(0, ch).parallel().forEach(by -> correctRow(nv21, w, h, by, x0, tx, sGn, cRn, cBn));
     }
 
-    private static void correctRow(byte[] nv21, int w, int h, int by, int[] x0, float[] tx) {
+    private static void correctRow(byte[] nv21, int w, int h, int by, int[] x0, float[] tx,
+            float[] sGn, float[] cRn, float[] cBn) {
         float fy = (2f * by + 1f) / h * (GY - 1);
         int y0 = Math.min(GY - 2, (int) fy);
         float ty = fy - y0;
@@ -123,9 +176,9 @@ final class HiresShading {
         float[] sg = new float[GX], cr = new float[GX], cb = new float[GX];
         for (int i = 0; i < GX; i++) {
             int a = y0 * GX + i, b = a + GX;
-            sg[i] = S_G[a] + ty * (S_G[b] - S_G[a]);
-            cr[i] = C_R[a] + ty * (C_R[b] - C_R[a]);
-            cb[i] = C_B[a] + ty * (C_B[b] - C_B[a]);
+            sg[i] = sGn[a] + ty * (sGn[b] - sGn[a]);
+            cr[i] = cRn[a] + ty * (cRn[b] - cRn[a]);
+            cb[i] = cBn[a] + ty * (cBn[b] - cBn[a]);
         }
         final float span = FADE_HI - FADE_LO;
         int row0 = 2 * by * w, row1 = row0 + w, uv = w * h + by * w;

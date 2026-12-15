@@ -60,16 +60,13 @@ final class MediaSaver {
 
     /**
      * Encodes an NV21 frame (e.g. a full-resolution YUV still) and saves it with full EXIF;
-     * {@code fixShading} first applies the 108MP shading fix (HiresShading) in place.
+     * {@code fixShading} first applies the 108MP shading fix (HiresShading) in place, as far as
+     * the shot's light calls for it.
      */
     void saveYuvAsJpeg(byte[] nv21, int width, int height, ShotInfo shot, int token, boolean fixShading) {
         io.execute(() -> {
             try {
-                if (fixShading) {
-                    long t0 = android.os.SystemClock.elapsedRealtime();
-                    HiresShading.apply(nv21, width, height);
-                    Log.i(CameraController.TAG, "108MP shading fix: " + (android.os.SystemClock.elapsedRealtime() - t0) + " ms");
-                }
+                if (fixShading) applyShadingFix(nv21, width, height, shot);
                 java.io.ByteArrayOutputStream jpeg = new java.io.ByteArrayOutputStream(width * height / 4);
                 new android.graphics.YuvImage(nv21, android.graphics.ImageFormat.NV21, width, height, null)
                         .compressToJpeg(new android.graphics.Rect(0, 0, width, height), 95, jpeg);
@@ -81,6 +78,47 @@ final class MediaSaver {
                 callback.onSaveError("Out of memory encoding " + width + "x" + height, token);
             }
         });
+    }
+
+    /**
+     * The 108MP shading fix, scaled by {@link HiresShading#weight} from the shot's white balance and
+     * light level; skipped when the weight is negligible (daylight) or the result never comes.
+     */
+    private static void applyShadingFix(byte[] nv21, int width, int height, ShotInfo shot) {
+        // The result normally arrives before a 108MP image; allow it a second if not.
+        CaptureResult r = shot.result;
+        for (int i = 0; r == null && i < 100; i++) {
+            android.os.SystemClock.sleep(10);
+            r = shot.result;
+        }
+        if (r == null) {
+            Log.w(CameraController.TAG, "108MP shading fix skipped: no capture result");
+            return;
+        }
+        android.hardware.camera2.params.RggbChannelVector gains = r.get(CaptureResult.COLOR_CORRECTION_GAINS);
+        float gainR = gains != null ? gains.getRed() : Float.NaN;
+        float gainB = gains != null ? gains.getBlue() : Float.NaN;
+        Long ns = r.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+        Integer iso = r.get(CaptureResult.SENSOR_SENSITIVITY);
+        Integer boost = r.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
+        Float n = r.get(CaptureResult.LENS_APERTURE);
+        double fNumber = n != null && n > 0 ? n : shot.lens.aperture;
+        float ev100 = Float.NaN;
+        if (ns != null && ns > 0 && iso != null && iso > 0 && fNumber > 0) {
+            double total = boost != null && boost > 100 ? iso * boost / 100.0 : iso;
+            ev100 = (float) (Math.log(fNumber * fNumber * 1e9 / ns * 100 / total) / Math.log(2));
+        }
+        float weight = HiresShading.weight(gainR, gainB, ev100);
+        String why = String.format(Locale.US, "weight %.2f (gains R %.3f B %.3f, ln(R/B) %.2f, EV %.1f)",
+                weight, gainR, gainB, Math.log(gainR / gainB), ev100);
+        if (!(weight >= HiresShading.MIN_WEIGHT)) {
+            Log.i(CameraController.TAG, "108MP shading fix skipped: " + why);
+            return;
+        }
+        long t0 = android.os.SystemClock.elapsedRealtime();
+        HiresShading.apply(nv21, width, height, weight);
+        Log.i(CameraController.TAG, "108MP shading fix: " + why + ", "
+                + (android.os.SystemClock.elapsedRealtime() - t0) + " ms");
     }
 
     /** Thumbnail of a saved image via MediaStore (which applies the EXIF orientation). */

@@ -1,26 +1,28 @@
 # Reference implementation of Lumen's 108MP shading fix (src/.../HiresShading.java), same maths:
-#   python -I applyfix.py <table.json> <in.jpg> <out.png> [width]     decode (downscaled to width,
-#       default 1500), convert to NV21 (4:2:0, chroma = 2x2 mean), fix, convert back, save
-#   python -I applyfix.py <table.json> --nv21 <in.nv21> <w> <h> <out.nv21>
+#   [WEIGHT=1] python -I applyfix.py <table.json> <in.jpg> <out.png> [width]     decode (downscaled
+#       to width, default 1500), convert to NV21 (4:2:0, chroma = 2x2 mean), fix, convert back, save
+#   [WEIGHT=1] python -I applyfix.py <table.json> --nv21 <in.nv21> <w> <h> <out.nv21>
 # <table.json> is maketable.py output (linear node gains kR, kG, kB on a gx x gy grid whose nodes
-# sit on the image edges). Per node, gamma domain: sG = min(kG, MAX)^(STRENGTH/2.2),
-# cR = (kR/kG)^(1/2.2), cB = (kB/kG)^(1/2.2); bilinear at each 2x2 block's centre (vertical, then
-# horizontal). Per pixel: JFIF R'G'B' from Y and the block's chroma; colour faded out as
-# max(R',G',B') goes FADE_LO -> FADE_HI; then back to Y (per pixel) and Cb/Cr (block mean).
-# Env: STRENGTH (luma, default 0.5), MAXG (default 2).
+# sit on the image edges). Per node, gamma domain, with WEIGHT = HiresShading.weight (1 = the
+# calibration's light): sG = min(kG, MAXG)^(STRENGTH*WEIGHT/2.2), cR = (kR/kG)^(WEIGHT/2.2),
+# cB = (kB/kG)^(WEIGHT/2.2); bilinear at each 2x2 block's centre (vertical, then horizontal). Per
+# pixel: JFIF R'G'B' from Y and the block's chroma; all three scaled by sG, R' and B' also by the
+# colour gains, faded out as max(R',G',B') goes FADE_LO -> FADE_HI; then back to Y (per pixel) and
+# Cb/Cr (block mean). Env: WEIGHT (default 1), STRENGTH (default 0.3), MAXG (default 2).
 import sys, json, os
 
 GAMMA = 2.2
-STRENGTH = float(os.environ.get("STRENGTH", "0.5"))
+WEIGHT = float(os.environ.get("WEIGHT", "1"))
+STRENGTH = float(os.environ.get("STRENGTH", "0.3"))
 MAXG = float(os.environ.get("MAXG", "2"))
 FADE_LO, FADE_HI = 215.0, 250.0
 
 def nodes(t):
     sg, cr, cb = [], [], []
     for kr, kg, kb in zip(t["kR"], t["kG"], t["kB"]):
-        sg.append(min(kg, MAXG) ** (STRENGTH / GAMMA))
-        cr.append((kr / kg) ** (1 / GAMMA))
-        cb.append((kb / kg) ** (1 / GAMMA))
+        sg.append(min(kg, MAXG) ** (STRENGTH * WEIGHT / GAMMA))
+        cr.append((kr / kg) ** (WEIGHT / GAMMA))
+        cb.append((kb / kg) ** (WEIGHT / GAMMA))
     return sg, cr, cb
 
 def clamp(v):
