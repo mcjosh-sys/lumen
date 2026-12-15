@@ -363,5 +363,72 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
   centre also renders about 5% warmer on the flat field). EV 3.0 gives w = 0.44, and the colour-only
   build took 555 ms. The capture result arrives before the 108MP image (about 1.1–1.5 s vs
   1.3–1.8 s). Exposure compensation shifts EV100 and so the weight, by about 0.13 per EV.
-- Open: a flat field in in-between light (indoors by day, EV ~3, mildly warm) would show whether the
-  ramps are right there, and whether colour temperature or light level is the axis.
+- Superseded in part by the next section: the light ramp now ends at EV 5, not 7.3.
+
+### E25 more lights: dim window mix, in-between, and the 108MP high-gain cast (2026-12-15, T9–T13)
+- Three more flat-field sets (same paper over the lens). Each run is 12MP (+ DNG), 108MP, 108MP fixed
+  on the phone, 12MP, 108MP, 12MP, with shots paired by time. "Need" below is the coefficient of the
+  room flat-field pattern (f48) in the 108MP/12MP map, i.e. the share of the room fix this light
+  needs. On-phone weights are what the build of 5ab0283 computed.
+  - **EXTREME** (16:11, dim room by day, `LUMEN_20261215_161118_585.jpg` … `_161306_248.jpg`): 12MP at its
+    AE limit (ISO 2000 × boost 8, 1/12.5 s). The 108MP still was ISO 801 × boost 16 (total ~12800),
+    EV −1.7, and came out purple with vertical banding. G is ~3/255 at the edges, and even the centre
+    is magenta. Unusable for shading.
+  - **DIM-MIX** (16:18–16:20, facing the window 2–3 m away, `_161826_237` … `_162014_239`): 108MP ISO
+    801 × boost 11.4, EV −1.3, still gains ln(R/B) −0.27, on-phone w 0.86. Colour need, once a
+    level term absorbs the cast below: R/G 0.8–0.9, B/G 0.9–1.0 (block jackknife ±0.1–0.2). The
+    on-phone fix removes the room pattern (residual 0.01–0.19 / 0.00–0.16). The last 12MP shot
+    (`_162014_239`) follows a 20% light drop and is no reference for brightness.
+  - **MID** (16:24–16:27, ~1 m from the window, `_162443_677` … `_162724_177`): 108MP ISO 800 × boost
+    ~1.5, 1/50 s, EV 3.5, still gains ln(R/B) −0.20 (DNG −0.15…−0.19), on-phone w 0.35.
+    - Uncorrected need: R/G 0.15–0.16 and B/G 0.08–0.19 (two shots, two analyses), with G 0.00 ± 0.035.
+      In this light the paths already match in brightness (G RMS 0.6–1.0%).
+    - At w 0.35 the phone over-corrects: residual R/G −0.14, B/G −0.13, G −0.05, colour RMS
+      2.2 / 2.1% against 2.0–2.1 / 2.1–2.3% uncorrected, and G RMS 1.4% against 0.8–1.0%.
+    - An `applyfix.py` sweep puts the optimum at w 0.15–0.2. Combined R/G+B/G RMS: 2.62 → 2.40%
+      (108a) and 2.39 → 2.13% (108b) at w 0.15; 0.35 is no better than 0, 0.5 is worse (3.2%), and 1 is
+      much worse (6.9%).
+    - A second, smaller positional R/G pattern repeats between the two 108MP shots (9x7 grid
+      cross-validated R² 0.68–0.77): +1…+3% on the left, −6…−8% at the right-hand corners in stored
+      orientation. It is about 1.6% RMS, it is not the room pattern, and daylight holds little of it.
+      Not corrected (one session).
+- Weight rule: white balance alone (0.72 at MID), light level alone on the old ramp (0.49) and
+  min() (0.51) all fail MID, and the old product (0.35) is about 2× too strong there. The light
+  ramp now runs from EV −0.5 (full) to EV 5 (none), the white-balance ramp is unchanged, and the
+  product stays. Computed weights against need:
+  - room calibration 1 (1);
+  - DIM-MIX 0.86 (0.8–1.0);
+  - busy room scene 0.77 (R/G 0.78, B/G 1.02);
+  - MID 0.19 (0.15 ± 0.05);
+  - T8 indoor shots 0.23–0.29;
+  - daylight 0 (0).
+- Brightness stays at 0.3 × w. It needs ~0 at MID (gets 0.06) and 0.24 in the busy room (gets
+  0.23). DIM-MIX wants more (0.4–0.75 of the pattern; DIM-MIX g also follows its own centre-hotspot
+  level at +0.35 per ln, like ROOM), so its corners stay up to 10–20% darker than the 12MP path.
+  That error is on the conservative side. The 108MP corner gain against the 12MP path itself
+  changes with gain (1.10 daylight, 0.80 ROOM, 0.59 DIM-MIX, 0.35 EXTREME).
+- **108MP high-gain cast.** This is not shading, and the table cannot fix it.
+  - Above the boost of ROOM (7.7), the 108MP path turns weak signal magenta: G drops while R and B
+    hold or rise. The 12MP DNG with its gain map stays neutral (2.5% RMS), so the 108MP path
+    causes it.
+  - It follows each pixel's raw level and the boost, not position. At equal level, the cast is
+    the same left/right, top/bottom and inner/outer. A G offset of about −3 DN (108MP raw, estimated)
+    explains 88% / 81% of the DIM-MIX R/G / B/G maps.
+  - By set: none in daylight (boost ~1) or the busy room (3.8), at most +5% at 6–8 DN in ROOM
+    (7.7). At DIM-MIX (11.4) it is over 2% wherever output G is below ~140/255 and about +45% at
+    6–8 DN. At EXTREME (16) it covers the whole frame, G is crushed and nothing can be recovered.
+  - The fix leaves it as it is (+44.7% → +45.1% at 6–8 DN). It is 97% of the DIM-MIX colour error
+    (R/G ~30%, B/G ~37% RMS).
+  - Fixed column banding, amplified by the boost, is in all three dim sets: about 1% in ROOM and
+    6–7% of G in EXTREME.
+  - Open: the onset (only bracketed by boost 7.7 → 11.4, and ROOM was shot 1h45 earlier, so session
+    or heat is not ruled out) and the mechanism (black offset vs noise clipping; the 108MP RAW
+    crashes the HAL, so raw levels are estimates).
+  - Options for the app: warn when a 108MP still needs boost > ~8 (total ISO > ~6400 at analog
+    800), keep the boost down with a longer 108MP exposure, or point to Photo mode in dim light.
+    The test that would settle the onset: one session at fixed lamp light with the 108MP boost
+    bracketed 6/8/10/12/16 (AE off), one shot at half the signal with the same boost, and a
+    lens-capped 108MP frame at ISO 6400 and 12800.
+- The 108MP still's own AWB reads about 0.03–0.06 warmer in ln(R/B) than the 12MP DNG of the same
+  light (T8, EXTREME, MID). The white-balance ramp ends come from DNGs, so for 108MP stills the WB
+  part runs about 0.1 high. The fitted needs above already include that.
