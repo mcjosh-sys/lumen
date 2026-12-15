@@ -25,9 +25,10 @@ import java.util.concurrent.Executors;
 
 /** Writes photos to DCIM/Lumen on its own thread so the camera thread never blocks on storage. */
 final class MediaSaver {
+    /** {@code token} is the capture token passed to the save call (0 when there is none). */
     interface Callback {
-        void onSaved(Uri uri, Bitmap thumbnail);
-        void onSaveError(String message);
+        void onSaved(Uri uri, Bitmap thumbnail, int token);
+        void onSaveError(String message, int token);
     }
 
     private interface Writer { void write(OutputStream out) throws IOException; }
@@ -45,27 +46,27 @@ final class MediaSaver {
         this.callback = callback;
     }
 
-    void saveJpeg(byte[] data) {
+    void saveJpeg(byte[] data, int token) {
         io.execute(() -> {
-            Uri uri = write("jpg", "image/jpeg", out -> out.write(data));
-            if (uri != null) callback.onSaved(uri, thumbnail(data));
+            Uri uri = write("jpg", "image/jpeg", out -> out.write(data), token);
+            if (uri != null) callback.onSaved(uri, thumbnail(data), token);
         });
     }
 
     /** Encodes an NV21 frame (e.g. a full-resolution YUV still) and saves it with its orientation. */
-    void saveYuvAsJpeg(byte[] nv21, int width, int height, int orientationDeg) {
+    void saveYuvAsJpeg(byte[] nv21, int width, int height, int orientationDeg, int token) {
         io.execute(() -> {
             try {
                 java.io.ByteArrayOutputStream jpeg = new java.io.ByteArrayOutputStream(width * height / 4);
                 new android.graphics.YuvImage(nv21, android.graphics.ImageFormat.NV21, width, height, null)
                         .compressToJpeg(new android.graphics.Rect(0, 0, width, height), 95, jpeg);
-                Uri uri = write("jpg", "image/jpeg", out -> jpeg.writeTo(out));
+                Uri uri = write("jpg", "image/jpeg", out -> jpeg.writeTo(out), token);
                 if (uri == null) return;
                 setOrientation(uri, orientationDeg);
-                callback.onSaved(uri, loadThumbnail(uri));
+                callback.onSaved(uri, loadThumbnail(uri), token);
             } catch (OutOfMemoryError e) {
                 Log.e(CameraController.TAG, "YUV encode out of memory", e);
-                callback.onSaveError("Out of memory encoding " + width + "x" + height);
+                callback.onSaveError("Out of memory encoding " + width + "x" + height, token);
             }
         });
     }
@@ -115,17 +116,17 @@ final class MediaSaver {
         io.execute(() -> {
             try (DngCreator dng = new DngCreator(chars, result)) {
                 dng.setOrientation(exifOrientation(orientationDeg));
-                write("dng", "image/x-adobe-dng", out -> dng.writeImage(out, image));
+                write("dng", "image/x-adobe-dng", out -> dng.writeImage(out, image), 0);
             } catch (RuntimeException e) {
                 Log.e(CameraController.TAG, "DNG failed", e);
-                callback.onSaveError("RAW save failed: " + e.getMessage());
+                callback.onSaveError("RAW save failed: " + e.getMessage(), 0);
             } finally {
                 image.close();
             }
         });
     }
 
-    private Uri write(String ext, String mime, Writer writer) {
+    private Uri write(String ext, String mime, Writer writer, int token) {
         String name;
         synchronized (stamp) { name = "LUMEN_" + stamp.format(new Date()) + "." + ext; }
         ContentValues v = new ContentValues();
@@ -149,7 +150,7 @@ final class MediaSaver {
         } catch (IOException | RuntimeException e) {
             Log.e(CameraController.TAG, "save " + name + " failed", e);
             if (uri != null) resolver.delete(uri, null, null);
-            callback.onSaveError("Save failed: " + e.getMessage());
+            callback.onSaveError("Save failed: " + e.getMessage(), token);
             return null;
         }
     }

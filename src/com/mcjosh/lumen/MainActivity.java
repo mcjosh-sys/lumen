@@ -88,9 +88,12 @@ public class MainActivity extends Activity implements CameraController.Listener,
     private Integer proIso;        // null = auto
     private Long proExposureNs;    // null = auto
     private String picker;         // Pro: null, "iso" or "shutter"
+    private boolean resumed;       // between onResume and onPause (the camera thread is running)
     private boolean opened;        // camera opened since the last onResume
-    private boolean busy;
+    private boolean busy;          // a capture is in flight (shutter press to saved file)
+    private int busyToken;         // its token from CameraController, 0 = none
     private boolean pinnedLens;    // camera chosen by an experiment file; not saved as the user's lens
+    private boolean experimentActive;  // non-empty experiment file overrides the mode recipes
     private Uri lastUri;
 
     @Override
@@ -161,6 +164,8 @@ public class MainActivity extends Activity implements CameraController.Listener,
                 return true;
             }
         });
+        // Double-tap-and-drag zoom would also fire the long-press (AF reset) handler.
+        pinch.setQuickScaleEnabled(false);
         preview.setOnTouchListener((v, e) -> {
             pinch.onTouchEvent(e);
             if (!pinch.isInProgress()) gestures.onTouchEvent(e);
@@ -174,6 +179,7 @@ public class MainActivity extends Activity implements CameraController.Listener,
             camera.takePicture();
         });
         rawToggle.setOnClickListener(v -> {
+            if (busy) return;   // toggling rebuilds the session and would drop the shot in flight
             boolean on = !prefs.getBoolean("raw", false);
             prefs.edit().putBoolean("raw", on).apply();
             updateRawToggle();
@@ -196,6 +202,7 @@ public class MainActivity extends Activity implements CameraController.Listener,
         super.onResume();
         hideSystemBars();
         camera.start();
+        resumed = true;
         orientation.enable();
         if (lastUri == null) loadLastThumbnail();
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
@@ -209,8 +216,9 @@ public class MainActivity extends Activity implements CameraController.Listener,
     protected void onPause() {
         orientation.disable();
         camera.stop();
+        resumed = false;
         opened = false;
-        setBusy(null);
+        setBusy(0, null);
         super.onPause();
     }
 
@@ -228,16 +236,16 @@ public class MainActivity extends Activity implements CameraController.Listener,
 
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        // On a grant, the onResume that follows the permission dialog opens the camera.
         if (code != REQ_CAMERA) return;
-        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) openInitial();
-        else info.setText("Camera permission is required");
+        if (results.length == 0 || results[0] != PackageManager.PERMISSION_GRANTED) info.setText("Camera permission is required");
     }
 
     // ---------------------------------------------------------------- cameras and modes
 
     /** First open after resume; both the surface callback and onResume lead here, only one opens. */
     private void openInitial() {
-        if (opened || !preview.isAvailable()) return;
+        if (!resumed || opened || !preview.isAvailable()) return;
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return;
         if (allLenses == null) discoverLenses();
         if (physical.isEmpty()) { info.setText("No usable camera found"); return; }
@@ -245,6 +253,7 @@ public class MainActivity extends Activity implements CameraController.Listener,
         buildModeRow();
         // A developer experiment may pin the camera id (any probed id, including logical ones).
         Experiment pinned = Experiment.load(experimentFile);
+        experimentActive = !pinned.isEmpty();
         pinnedLens = false;
         if (pinned.cameraId != null) {
             for (Lens l : allLenses) {
@@ -449,7 +458,8 @@ public class MainActivity extends Activity implements CameraController.Listener,
     }
 
     private void updateRawToggle() {
-        boolean available = current != null && current.rawSize != null && (pinnedLens || mode.allowsRaw(current));
+        boolean available = current != null && current.rawSize != null
+                && (experimentActive || mode.allowsRaw(current));
         rawToggle.setVisibility(available ? View.VISIBLE : View.GONE);
         boolean on = prefs.getBoolean("raw", false);
         rawToggle.setTextColor(on ? Color.BLACK : Color.WHITE);
@@ -459,11 +469,18 @@ public class MainActivity extends Activity implements CameraController.Listener,
         rawToggle.setBackground(bg);
     }
 
-    private void setBusy(String text) {
-        busy = text != null;
-        busyView.setText(text);
-        busyView.setVisibility(busy ? View.VISIBLE : View.GONE);
-        shutter.setAlpha(busy ? 0.4f : 1f);
+    /** Shows capture {@code token} as busy; the overlay only when {@code text} is non-empty. */
+    private void setBusy(int token, String text) {
+        busyToken = token;
+        busy = token != 0;
+        boolean overlay = busy && text != null && !text.isEmpty();
+        busyView.setText(overlay ? text : null);
+        busyView.setVisibility(overlay ? View.VISIBLE : View.GONE);
+        shutter.setAlpha(overlay ? 0.4f : 1f);
+    }
+
+    private void endBusy(int token) {
+        if (token != 0 && token == busyToken) setBusy(0, null);
     }
 
     private void loadLastThumbnail() {
@@ -530,31 +547,35 @@ public class MainActivity extends Activity implements CameraController.Listener,
     }
 
     @Override
-    public void onBusy(String text) {
-        runOnUiThread(() -> setBusy(text));
+    public void onBusy(int token, String text) {
+        runOnUiThread(() -> {
+            if (text == null) endBusy(token);
+            else if (opened && (token == busyToken || !busy)) setBusy(token, text);
+        });
     }
 
     @Override
     public void onError(String message) {
         Log.e(CameraController.TAG, message);
-        runOnUiThread(() -> {
-            setBusy(null);
-            toast(message);
-        });
+        runOnUiThread(() -> toast(message));
     }
 
     @Override
-    public void onSaved(Uri uri, Bitmap thumbnail) {
+    public void onSaved(Uri uri, Bitmap thumbnail, int token) {
         runOnUiThread(() -> {
-            setBusy(null);
+            endBusy(token);
             lastUri = uri;
             if (thumbnail != null) thumb.setImageBitmap(thumbnail);
         });
     }
 
     @Override
-    public void onSaveError(String message) {
-        onError(message);
+    public void onSaveError(String message, int token) {
+        Log.e(CameraController.TAG, message);
+        runOnUiThread(() -> {
+            endBusy(token);
+            toast(message);
+        });
     }
 
     // ---------------------------------------------------------------- helpers

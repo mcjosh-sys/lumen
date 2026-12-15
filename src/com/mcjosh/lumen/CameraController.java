@@ -44,8 +44,12 @@ final class CameraController {
         void onOpened(Lens lens, Size previewSize);
         void onStatus(String text);
         void onShutter();
-        /** A slow capture started (text to show) ; cleared by the next save, save error or error. */
-        void onBusy(String text);
+        /**
+         * Capture {@code token} is in flight: {@code text} is the overlay message ("" for none), or
+         * null when the capture ended without an image (failure, timeout, teardown). A successful
+         * capture ends when MediaSaver reports the save with the same token.
+         */
+        void onBusy(int token, String text);
         void onError(String message);
     }
 
@@ -62,6 +66,8 @@ final class CameraController {
     // Still-capture state machine: lock focus, run AE precapture, then shoot.
     private static final int PREVIEW = 0, WAIT_LOCK = 1, WAIT_PRECAPTURE = 2, WAIT_NON_PRECAPTURE = 3, TAKING = 4;
     private static final long STATE_TIMEOUT_MS = 1500;
+    /** Watchdog from shutter press to image (covers the AF/AE lock waits); multi-frame modes get more. */
+    private static final long CAPTURE_TIMEOUT_MS = 12_000, SLOW_CAPTURE_TIMEOUT_MS = 25_000;
 
     private final CameraManager manager;
     private final Listener listener;
@@ -89,6 +95,9 @@ final class CameraController {
     private long stateSince;
     private int frames;
     private int shotOrientation;
+    private int captureSeq;
+    private int pendingCapture;      // token of the capture in flight, 0 = none
+    private final Runnable captureWatchdog = this::onCaptureTimeout;
     private final Map<Long, Image> rawImages = new HashMap<>();
     private final Map<Long, TotalCaptureResult> rawResults = new HashMap<>();
 
@@ -197,8 +206,13 @@ final class CameraController {
 
     void takePicture() {
         post(() -> {
-            if (session == null || state != PREVIEW) return;
+            if (session == null || state != PREVIEW || pendingCapture != 0) return;
             shotOrientation = jpegOrientation();
+            pendingCapture = ++captureSeq;
+            listener.onBusy(pendingCapture, "");
+            long timeout = (!fromFile && mode.busyText() != null ? SLOW_CAPTURE_TIMEOUT_MS : CAPTURE_TIMEOUT_MS)
+                    + (manualShutter() ? manualExposureNs / 1_000_000L : 0);
+            bg.postDelayed(captureWatchdog, timeout);
             if (manualShutter()) {
                 captureStill();
             } else if (lens.hasAf) {
@@ -280,11 +294,11 @@ final class CameraController {
                 }
                 @Override public void onDisconnected(CameraDevice d) {
                     d.close();
-                    if (device == d) device = null;
+                    if (device == d) { device = null; endCapture(pendingCapture, null); }
                 }
                 @Override public void onError(CameraDevice d, int error) {
                     d.close();
-                    if (device == d) device = null;
+                    if (device == d) { device = null; endCapture(pendingCapture, null); }
                     listener.onError("Camera " + lens.id + " error " + error);
                 }
             });
@@ -570,10 +584,11 @@ final class CameraController {
         try {
             b = device.createCaptureRequest(exp.stillTemplate != null ? exp.stillTemplate : CameraDevice.TEMPLATE_STILL_CAPTURE);
         } catch (CameraAccessException | RuntimeException e) {
-            listener.onError("Capture failed: " + e.getMessage());
+            endCapture(pendingCapture, "Capture failed: " + e.getMessage());
             unlock();
             return;
         }
+        final int token = pendingCapture;
         b.addTarget(jpegReader.getSurface());
         if (Boolean.TRUE.equals(exp.stillWithPreview)) b.addTarget(previewSurface);
         if (raw) {
@@ -598,12 +613,13 @@ final class CameraController {
         if (busy == null && manualExposureNs != null && manualShutter() && manualExposureNs >= 1_000_000_000L) {
             busy = String.format(Locale.US, "Exposing %.0f s…", manualExposureNs / 1e9);
         }
-        if (busy != null) listener.onBusy(busy);
+        if (busy != null) listener.onBusy(token, busy);
         capture(b.build(), new CameraCaptureSession.CaptureCallback() {
             @Override public void onCaptureStarted(CameraCaptureSession s, CaptureRequest r, long ts, long frame) {
                 listener.onShutter();
             }
             @Override public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult result) {
+                if (s != session) return;   // a superseded session (e.g. RAW toggled); its state is gone
                 Log.i(TAG, String.format(Locale.US, "%s still on camera %s: result after %d ms, ISO %s, %s ns",
                         mode.label, lens.id, (SystemClock.elapsedRealtimeNanos() - stillRequestedNs) / 1_000_000,
                         result.get(CaptureResult.SENSOR_SENSITIVITY), result.get(CaptureResult.SENSOR_EXPOSURE_TIME)));
@@ -622,10 +638,31 @@ final class CameraController {
                 unlock();
             }
             @Override public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r, CaptureFailure f) {
-                listener.onError("Capture failed (reason " + f.getReason() + ")");
+                if (s != session) return;
+                endCapture(token, "Capture failed (reason " + f.getReason() + ")");
                 unlock();
             }
+            @Override public void onCaptureBufferLost(CameraCaptureSession s, CaptureRequest r, Surface target, long frame) {
+                if (s != session || jpegReader == null || target != jpegReader.getSurface()) return;
+                endCapture(token, "The camera dropped the photo");
+            }
         });
+    }
+
+    /** Ends capture {@code token} without an image (no-op if it already ended). */
+    private void endCapture(int token, String error) {
+        if (token == 0 || token != pendingCapture) return;
+        pendingCapture = 0;
+        bg.removeCallbacks(captureWatchdog);
+        listener.onBusy(token, null);
+        if (error != null) listener.onError(error);
+    }
+
+    private void onCaptureTimeout() {
+        if (pendingCapture == 0) return;
+        Log.w(TAG, "capture " + pendingCapture + " timed out in state " + state);
+        endCapture(pendingCapture, "Capture timed out");
+        if (state != PREVIEW) unlock();
     }
 
     private void unlock() {
@@ -640,23 +677,29 @@ final class CameraController {
     }
 
     private void onStill(ImageReader r) {
+        int token = 0;
         try (Image img = r.acquireNextImage()) {
             if (img == null) return;
+            // The image is here: the saver reports the end of this capture with the same token.
+            token = pendingCapture;
+            pendingCapture = 0;
+            bg.removeCallbacks(captureWatchdog);
             if (fromFile) {
                 Log.i(EXP_TAG, String.format(Locale.US, "still image %dx%d fmt=0x%x after %d ms",
                         img.getWidth(), img.getHeight(), img.getFormat(),
                         (SystemClock.elapsedRealtimeNanos() - stillRequestedNs) / 1_000_000));
             }
             if (img.getFormat() == ImageFormat.YUV_420_888) {
-                saver.saveYuvAsJpeg(toNv21(img, exp.swapChroma), img.getWidth(), img.getHeight(), shotOrientation);
+                saver.saveYuvAsJpeg(toNv21(img, exp.swapChroma), img.getWidth(), img.getHeight(), shotOrientation, token);
                 return;
             }
             ByteBuffer buf = img.getPlanes()[0].getBuffer();
             byte[] data = new byte[buf.remaining()];
             buf.get(data);
-            saver.saveJpeg(data);
+            saver.saveJpeg(data, token);
         } catch (OutOfMemoryError e) {
             Log.e(TAG, "still too large for memory", e);
+            if (token != 0) listener.onBusy(token, null);
             listener.onError("Out of memory handling the still image");
         }
     }
@@ -732,6 +775,7 @@ final class CameraController {
     }
 
     private void closeSession() {
+        endCapture(pendingCapture, null);   // its image can no longer arrive
         if (session != null) { session.close(); session = null; }
         if (jpegReader != null) { jpegReader.close(); jpegReader = null; }
         if (rawReader != null) { rawReader.close(); rawReader = null; }
