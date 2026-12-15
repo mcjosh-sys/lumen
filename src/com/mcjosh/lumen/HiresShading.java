@@ -20,10 +20,11 @@ import java.util.stream.IntStream;
  *
  * <p>The same flat field in daylight (AsShotNeutral 0.60/1/0.68, EV 7.3) needs no fix: there the
  * table would add the error it removes in room light. {@link #weight} therefore scales the whole
- * fix (in log terms) from 1 in conditions like the calibration to 0 in daylight, by white balance
- * and by light level. Two lights cannot tell which of the two matters, so the weight is their
- * product: deliberately conservative, since a fix where none is needed does more harm than a
- * partial one.
+ * fix (in log terms) from 1 in conditions like the calibration to 0 in brighter, cooler light, by
+ * white balance and by light level, as the product of the two: a fix where none is needed does
+ * more harm than a partial one. Flat fields in four lights set its ends: dim lamp light (1),
+ * dim window-and-room light at EV -1.3 (needs 0.8-1), window light at EV 3.5 (needs about 0.15)
+ * and daylight at EV 7.3 (none); a busy room-light scene at EV 0.75 needs 0.8-1.
  *
  * <p>The fix runs on the JFIF YCbCr frame (NV21) before the JPEG encode, in the gamma domain: a
  * linear gain k is applied as k^(1/2.2) to R'G'B'. Colour fades out as a pixel nears clipping, so
@@ -51,8 +52,11 @@ final class HiresShading {
      * room light (full fix) and daylight (no fix). Warmer light has the lower value.
      */
     static final float WB_ROOM = -0.33f, WB_DAYLIGHT = 0.13f;
-    /** Light level as the still's EV at ISO 100: the calibration's room light and daylight. */
-    static final float EV_ROOM = -0.5f, EV_DAYLIGHT = 7.3f;
+    /**
+     * Light level as the still's EV at ISO 100: full fix at the calibration's room light, none
+     * from EV_NONE up (window light at EV 3.5 needed only about 0.15 of the fix).
+     */
+    static final float EV_ROOM = -0.5f, EV_NONE = 5f;
     /** Below this weight the fix is skipped. */
     static final float MIN_WEIGHT = 0.02f;
 
@@ -116,7 +120,7 @@ final class HiresShading {
 
     /**
      * How much of the fix a still needs, 0..1: the product of where its white balance and its
-     * light level sit between daylight (0) and the calibration's room light (1), each linear and
+     * light level sit between no fix (0) and the calibration's room light (1), each linear and
      * clamped. {@code gainR}, {@code gainB}: COLOR_CORRECTION_GAINS; {@code ev100}: the scene's
      * EV at ISO 100, log2(N^2 / t) - log2(ISO / 100). Missing (NaN), infinite or non-positive
      * inputs give 0.
@@ -127,7 +131,7 @@ final class HiresShading {
             return 0;
         }
         float wb = (float) Math.log(gainR / gainB);
-        return ramp(wb, WB_DAYLIGHT, WB_ROOM) * ramp(ev100, EV_DAYLIGHT, EV_ROOM);
+        return ramp(wb, WB_DAYLIGHT, WB_ROOM) * ramp(ev100, EV_NONE, EV_ROOM);
     }
 
     /** 0 at {@code zeroAt}, 1 at {@code oneAt}, linear between, clamped outside. */
