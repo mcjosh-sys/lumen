@@ -42,6 +42,8 @@ final class Lens {
     final Size[] highResJpeg;
     /** CONTROL_ZOOM_RATIO range, or null when the camera has none. */
     final Range<Float> zoomRange;
+    final Range<Integer> evRange;  // AE compensation steps, (0, 0) when unsupported
+    final float evStep;            // EV per compensation step
     String label = "";
 
     private Lens(String id, CameraCharacteristics c, boolean listed) {
@@ -75,6 +77,10 @@ final class Lens {
         highResJpeg = map == null ? null : map.getHighResolutionOutputSizes(ImageFormat.JPEG);
         previewSize = choosePreview(map == null ? null : map.getOutputSizes(SurfaceTexture.class), jpegSize);
         zoomRange = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+        Range<Integer> ev = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+        evRange = ev != null ? ev : new Range<>(0, 0);
+        android.util.Rational step = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+        evStep = step != null && step.getDenominator() != 0 ? step.floatValue() : 0;
     }
 
     boolean isFront() { return facing == CameraMetadata.LENS_FACING_FRONT; }

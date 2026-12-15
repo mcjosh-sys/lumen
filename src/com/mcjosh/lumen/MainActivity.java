@@ -10,6 +10,7 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.camera2.CameraManager;
 import android.media.MediaActionSound;
@@ -39,6 +40,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
 
 public class MainActivity extends Activity implements CameraController.Listener, MediaSaver.Callback {
     private static final int REQ_CAMERA = 1;
@@ -95,6 +97,15 @@ public class MainActivity extends Activity implements CameraController.Listener,
     private boolean pinnedLens;    // camera chosen by an experiment file; not saved as the user's lens
     private boolean experimentActive;  // non-empty experiment file overrides the mode recipes
     private Uri lastUri;
+    private CountDownLatch cameraClosed;   // from the last controller's stop(), null before the first
+    private int evSteps;           // exposure compensation in current.evStep units
+    private float evDrag;          // EV accumulated by the current drag
+    private boolean aeLock;        // AE/AF lock requested by a long-press
+    private TextView hint;         // "AE/AF LOCK" / "EV +0.7" under the top bar
+    private boolean cameraReady;   // the session is configured (taps can focus and lock)
+    private int deviceOrientation; // last OrientationEventListener reading, handed to new controllers
+    private int phantomToken;      // capture whose viewfinder frame stands in as the thumbnail, 0 = none
+    private Drawable thumbBefore;  // the thumbnail to restore if that capture is never saved
 
     @Override
     protected void onCreate(Bundle state) {
@@ -125,7 +136,10 @@ public class MainActivity extends Activity implements CameraController.Listener,
         sound = new MediaActionSound();
         sound.load(MediaActionSound.SHUTTER_CLICK);
         orientation = new OrientationEventListener(this) {
-            @Override public void onOrientationChanged(int o) { camera.setDeviceOrientation(o); }
+            @Override public void onOrientationChanged(int o) {
+                deviceOrientation = o;
+                camera.setDeviceOrientation(o);
+            }
         };
 
         getWindow().setDecorFitsSystemWindows(false);
@@ -142,17 +156,49 @@ public class MainActivity extends Activity implements CameraController.Listener,
             @Override public void onSurfaceTextureUpdated(SurfaceTexture st) { }
         });
 
+        // Tap: focus and meter there. Long-press: AE/AF lock there. Vertical drag: exposure
+        // compensation. Tap the focus ring: back to full auto.
         GestureDetector gestures = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
-            @Override public boolean onDown(MotionEvent e) { return true; }
+            @Override public boolean onDown(MotionEvent e) {
+                evDrag = current == null ? 0 : evSteps * current.evStep;
+                return true;
+            }
             @Override public boolean onSingleTapUp(MotionEvent e) {
-                camera.focusAt(e.getX() / preview.getWidth(), e.getY() / preview.getHeight());
+                // The controller only acts on taps in a live, idle preview; keep the UI in step.
+                if (!cameraReady || busy) return false;
+                if (ringHit(e)) {
+                    resetExposure();
+                    return true;
+                }
+                camera.focusAt(e.getX() / preview.getWidth(), e.getY() / preview.getHeight(), false);
+                aeLock = false;
+                updateHint();
                 showFocusRing(e.getX(), e.getY());
                 return true;
             }
             @Override public void onLongPress(MotionEvent e) {
-                camera.resetFocus();
-                focusRing.setVisibility(View.INVISIBLE);
-                toast("Auto focus");
+                if (!cameraReady || busy) return;
+                camera.focusAt(e.getX() / preview.getWidth(), e.getY() / preview.getHeight(), true);
+                aeLock = true;
+                updateHint();
+                showFocusRing(e.getX(), e.getY());
+                preview.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+            }
+            @Override public boolean onScroll(MotionEvent e1, MotionEvent e2, float dx, float dy) {
+                if (!canAdjustEv() || Math.abs(dy) < Math.abs(dx)) return false;
+                // Up is brighter; a drag over the full preview height spans 8 EV.
+                evDrag += dy / preview.getHeight() * 8f;
+                // Clamp the drag itself, so reversing past the end of the range acts at once.
+                evDrag = Math.max(current.evRange.getLower() * current.evStep,
+                        Math.min(current.evRange.getUpper() * current.evStep, evDrag));
+                int steps = Math.round(evDrag / current.evStep);
+                steps = Math.max(current.evRange.getLower(), Math.min(current.evRange.getUpper(), steps));
+                if (steps != evSteps) {
+                    evSteps = steps;
+                    camera.setEv(steps);
+                    updateHint();
+                }
+                return true;
             }
         });
         ScaleGestureDetector pinch = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -183,10 +229,16 @@ public class MainActivity extends Activity implements CameraController.Listener,
             boolean on = !prefs.getBoolean("raw", false);
             prefs.edit().putBoolean("raw", on).apply();
             updateRawToggle();
+            // The rebuilt session starts from continuous AF and whole-frame metering (the
+            // controller drops the lock too); EV is kept.
+            cameraReady = false;
+            aeLock = false;
+            focusRing.setVisibility(View.INVISIBLE);
+            updateHint();
             camera.setRaw(on);
         });
         thumb.setOnClickListener(v -> {
-            if (lastUri == null) return;
+            if (lastUri == null || phantomToken != 0) return;   // not the shot it shows yet
             try {
                 startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(lastUri, "image/*")
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
@@ -195,13 +247,24 @@ public class MainActivity extends Activity implements CameraController.Listener,
             }
         });
         info.setOnLongClickListener(v -> { showDiagnostics(); return true; });
+
+        hint = new TextView(this);
+        hint.setTextColor(0xFFFFD54F);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        hint.setTypeface(Typeface.DEFAULT_BOLD);
+        hint.setLetterSpacing(0.06f);
+        hint.setShadowLayer(dp(3), 0, 0, Color.BLACK);
+        hint.setVisibility(View.GONE);
+        ((FrameLayout) findViewById(R.id.root)).addView(hint,
+                new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.TOP | Gravity.CENTER_HORIZONTAL));
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         hideSystemBars();
-        camera.start();
+        camera.start(cameraClosed);
         resumed = true;
         orientation.enable();
         if (lastUri == null) loadLastThumbnail();
@@ -215,9 +278,14 @@ public class MainActivity extends Activity implements CameraController.Listener,
     @Override
     protected void onPause() {
         orientation.disable();
-        camera.stop();
+        // The close runs on the camera thread (device.close() can take ~0.6 s); the next controller
+        // waits for it before opening the camera again.
+        cameraClosed = camera.stop();
+        camera = new CameraController(manager, this, saver, experimentFile);
+        camera.setDeviceOrientation(deviceOrientation);   // the listener only reports changes
         resumed = false;
         opened = false;
+        cameraReady = false;
         setBusy(0, null);
         super.onPause();
     }
@@ -295,6 +363,10 @@ public class MainActivity extends Activity implements CameraController.Listener,
         zoom = clampZoom(z);
         picker = null;
         focusRing.setVisibility(View.INVISIBLE);
+        evSteps = 0;
+        aeLock = false;
+        cameraReady = false;
+        updateHint();
         buildLensRow();
         updateRawToggle();
         camera.open(l, mode, preview.getSurfaceTexture(), prefs.getBoolean("raw", false), zoom);
@@ -516,6 +588,7 @@ public class MainActivity extends Activity implements CameraController.Listener,
     @Override
     public void onOpened(Lens lens, Size size) {
         runOnUiThread(() -> {
+            cameraReady = true;
             int w = ((View) preview.getParent()).getWidth();
             // Preview buffers are landscape; in portrait the view is their transpose.
             int h = Math.round(w * (float) size.getWidth() / size.getHeight());
@@ -541,6 +614,15 @@ public class MainActivity extends Activity implements CameraController.Listener,
     public void onShutter() {
         sound.play(MediaActionSound.SHUTTER_CLICK);
         runOnUiThread(() -> {
+            // Instant feedback: the viewfinder frame stands in until the saved photo's thumbnail arrives.
+            if (preview.isAvailable() && preview.getWidth() > 0) {
+                Bitmap frame = preview.getBitmap(Math.max(1, preview.getWidth() / 6), Math.max(1, preview.getHeight() / 6));
+                if (frame != null) {
+                    if (phantomToken == 0) thumbBefore = thumb.getDrawable();
+                    phantomToken = busyToken;
+                    thumb.setImageBitmap(frame);
+                }
+            }
             preview.animate().alpha(0.2f).setDuration(60)
                     .withEndAction(() -> preview.animate().alpha(1).setDuration(120)).start();
         });
@@ -555,6 +637,20 @@ public class MainActivity extends Activity implements CameraController.Listener,
     }
 
     @Override
+    public void onCaptureLost(int token) {
+        runOnUiThread(() -> restoreThumb(token));
+    }
+
+    /** Capture {@code token} will not be saved: take its viewfinder frame off the thumbnail. */
+    private void restoreThumb(int token) {
+        if (token == 0 || token != phantomToken) return;
+        phantomToken = 0;
+        if (thumbBefore != null) thumb.setImageDrawable(thumbBefore);
+        else thumb.setImageDrawable(null);
+        thumbBefore = null;
+    }
+
+    @Override
     public void onError(String message) {
         Log.e(CameraController.TAG, message);
         runOnUiThread(() -> toast(message));
@@ -565,6 +661,14 @@ public class MainActivity extends Activity implements CameraController.Listener,
         runOnUiThread(() -> {
             endBusy(token);
             lastUri = uri;
+            if (phantomToken != 0 && token != phantomToken) {
+                // An earlier shot finished while a newer one's frame is shown: it becomes the
+                // fallback should the newer shot be lost.
+                if (thumbnail != null) thumbBefore = new android.graphics.drawable.BitmapDrawable(getResources(), thumbnail);
+                return;
+            }
+            phantomToken = 0;
+            thumbBefore = null;
             if (thumbnail != null) thumb.setImageBitmap(thumbnail);
         });
     }
@@ -574,11 +678,50 @@ public class MainActivity extends Activity implements CameraController.Listener,
         Log.e(CameraController.TAG, message);
         runOnUiThread(() -> {
             endBusy(token);
+            restoreThumb(token);
             toast(message);
         });
     }
 
     // ---------------------------------------------------------------- helpers
+
+    private boolean canAdjustEv() {
+        return current != null && current.evStep > 0 && !busy
+                && !(mode == Mode.PRO && proIso != null && proExposureNs != null);
+    }
+
+    /** True when the touch lands on the visible focus ring (tap it to return to full auto). */
+    private boolean ringHit(MotionEvent e) {
+        if (focusRing.getVisibility() != View.VISIBLE) return false;
+        float cx = focusRing.getX() + focusRing.getWidth() / 2f - preview.getX();
+        float cy = focusRing.getY() + focusRing.getHeight() / 2f - preview.getY();
+        return Math.hypot(e.getX() - cx, e.getY() - cy) < focusRing.getWidth() * 0.6f;
+    }
+
+    private void resetExposure() {
+        camera.resetFocus();
+        evSteps = 0;
+        aeLock = false;
+        focusRing.setVisibility(View.INVISIBLE);
+        updateHint();
+    }
+
+    private void updateHint() {
+        StringBuilder sb = new StringBuilder();
+        if (aeLock) sb.append("AE/AF LOCK");
+        if (evSteps != 0 && current != null) {
+            if (sb.length() > 0) sb.append("   ");
+            sb.append(String.format(Locale.US, "EV %+.1f", evSteps * current.evStep));
+        }
+        hint.setText(sb);
+        hint.setVisibility(sb.length() > 0 ? View.VISIBLE : View.GONE);
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) hint.getLayoutParams();
+        int top = topBar.getHeight() + dp(10);
+        if (lp.topMargin != top) {
+            lp.topMargin = top;
+            hint.setLayoutParams(lp);
+        }
+    }
 
     private void showFocusRing(float x, float y) {
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) focusRing.getLayoutParams();

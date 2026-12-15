@@ -33,6 +33,9 @@ final class MediaSaver {
 
     private interface Writer { void write(OutputStream out) throws IOException; }
 
+    /** Runs on the written file before it is published (IS_PENDING cleared). */
+    private interface Fixup { void apply(Uri uri) throws IOException; }
+
     private static final String DIR = "DCIM/Lumen";
     private static final int THUMB_PX = 256;
 
@@ -40,6 +43,8 @@ final class MediaSaver {
     private final Callback callback;
     private final ExecutorService io = Executors.newSingleThreadExecutor(r -> new Thread(r, "saver"));
     private final SimpleDateFormat stamp = new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US);
+    // Used on the saver thread only.
+    private final SimpleDateFormat exifTime = new SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US);
 
     MediaSaver(ContentResolver resolver, Callback callback) {
         this.resolver = resolver;
@@ -53,16 +58,15 @@ final class MediaSaver {
         });
     }
 
-    /** Encodes an NV21 frame (e.g. a full-resolution YUV still) and saves it with its orientation. */
-    void saveYuvAsJpeg(byte[] nv21, int width, int height, int orientationDeg, int token) {
+    /** Encodes an NV21 frame (e.g. a full-resolution YUV still) and saves it with full EXIF. */
+    void saveYuvAsJpeg(byte[] nv21, int width, int height, ShotInfo shot, int token) {
         io.execute(() -> {
             try {
                 java.io.ByteArrayOutputStream jpeg = new java.io.ByteArrayOutputStream(width * height / 4);
                 new android.graphics.YuvImage(nv21, android.graphics.ImageFormat.NV21, width, height, null)
                         .compressToJpeg(new android.graphics.Rect(0, 0, width, height), 95, jpeg);
-                Uri uri = write("jpg", "image/jpeg", out -> jpeg.writeTo(out), token);
+                Uri uri = write("jpg", "image/jpeg", out -> jpeg.writeTo(out), u -> writeExif(u, shot, width, height), token);
                 if (uri == null) return;
-                setOrientation(uri, orientationDeg);
                 callback.onSaved(uri, loadThumbnail(uri), token);
             } catch (OutOfMemoryError e) {
                 Log.e(CameraController.TAG, "YUV encode out of memory", e);
@@ -99,16 +103,79 @@ final class MediaSaver {
         return null;
     }
 
-    private void setOrientation(Uri uri, int deg) {
-        if (deg == 0) return;
+    /**
+     * Tags a JPEG that Lumen encoded: orientation, camera, time and the exposure from the still's
+     * capture result (when it has arrived). The HAL writes the same tags into its own JPEGs.
+     */
+    private void writeExif(Uri uri, ShotInfo shot, int width, int height) throws IOException {
         try (android.os.ParcelFileDescriptor fd = resolver.openFileDescriptor(uri, "rw")) {
-            if (fd == null) return;
+            if (fd == null) throw new IOException("no file descriptor");
             ExifInterface exif = new ExifInterface(fd.getFileDescriptor());
-            exif.setAttribute(ExifInterface.TAG_ORIENTATION, String.valueOf(exifOrientation(deg)));
+            exif.setAttribute(ExifInterface.TAG_ORIENTATION, String.valueOf(exifOrientation(shot.orientationDeg)));
+            exif.setAttribute(ExifInterface.TAG_MAKE, android.os.Build.MANUFACTURER);
+            exif.setAttribute(ExifInterface.TAG_MODEL, android.os.Build.MODEL);
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Lumen");
+            exif.setAttribute(ExifInterface.TAG_IMAGE_WIDTH, String.valueOf(width));
+            exif.setAttribute(ExifInterface.TAG_IMAGE_LENGTH, String.valueOf(height));
+            exif.setAttribute(ExifInterface.TAG_PIXEL_X_DIMENSION, String.valueOf(width));
+            exif.setAttribute(ExifInterface.TAG_PIXEL_Y_DIMENSION, String.valueOf(height));
+            exif.setAttribute(ExifInterface.TAG_COLOR_SPACE, "1");
+            Date when = new Date(shot.timeMillis);
+            String time = exifTime.format(when);
+            // EXIF wants "+HH:MM" (never "Z" for UTC).
+            int offMin = java.util.TimeZone.getDefault().getOffset(shot.timeMillis) / 60_000;
+            String offset = String.format(Locale.US, "%c%02d:%02d", offMin < 0 ? '-' : '+',
+                    Math.abs(offMin) / 60, Math.abs(offMin) % 60);
+            String subsec = String.format(Locale.US, "%03d", shot.timeMillis % 1000);
+            for (String[] t : new String[][] {
+                    { ExifInterface.TAG_DATETIME, ExifInterface.TAG_OFFSET_TIME, ExifInterface.TAG_SUBSEC_TIME },
+                    { ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_OFFSET_TIME_ORIGINAL, ExifInterface.TAG_SUBSEC_TIME_ORIGINAL },
+                    { ExifInterface.TAG_DATETIME_DIGITIZED, ExifInterface.TAG_OFFSET_TIME_DIGITIZED, ExifInterface.TAG_SUBSEC_TIME_DIGITIZED } }) {
+                exif.setAttribute(t[0], time);
+                exif.setAttribute(t[1], offset);
+                exif.setAttribute(t[2], subsec);
+            }
+            Lens lens = shot.lens;
+            // FNumber and ExposureTime take decimal strings: the framework ExifInterface parses them
+            // as doubles (stored as n/10000) and silently drops "a/b".
+            exif.setAttribute(ExifInterface.TAG_F_NUMBER, String.format(Locale.US, "%.2f", lens.aperture));
+            exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, rational(lens.focal, 100));
+            exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, String.valueOf(Math.round(lens.eqFocal)));
+            exif.setAttribute(ExifInterface.TAG_EXPOSURE_PROGRAM, String.valueOf(shot.exposureProgram));
+            exif.setAttribute(ExifInterface.TAG_EXPOSURE_MODE, shot.exposureProgram == ShotInfo.PROGRAM_AUTO ? "0" : "1");
+            exif.setAttribute(ExifInterface.TAG_WHITE_BALANCE, "0");
+            exif.setAttribute(ExifInterface.TAG_FLASH, "16");   // did not fire (none used)
+            CaptureResult r = shot.result;
+            if (r != null) {
+                Long ns = r.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                Integer iso = r.get(CaptureResult.SENSOR_SENSITIVITY);
+                Integer boost = r.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
+                if (ns != null && ns > 0) {
+                    exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, String.format(Locale.US, "%.6f", Math.max(1e-4, ns / 1e9)));
+                }
+                if (iso != null) {
+                    int total = boost != null && boost > 100 ? Math.round(iso * boost / 100f) : iso;
+                    exif.setAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS, String.valueOf(total));
+                }
+            }
             exif.saveAttributes();
-        } catch (IOException | RuntimeException e) {
-            Log.w(CameraController.TAG, "could not write EXIF orientation", e);
         }
+    }
+
+    /** An EXIF rational string with the given denominator. */
+    private static String rational(float value, int denominator) {
+        return Math.round(value * denominator) + "/" + denominator;
+    }
+
+    /** Closes {@code c} on the saver thread once every save queued before this call has finished. */
+    void closeAfterSaves(AutoCloseable c) {
+        io.execute(() -> {
+            try {
+                c.close();
+            } catch (Exception e) {
+                Log.w(CameraController.TAG, "close after saves", e);
+            }
+        });
     }
 
     /** Takes ownership of {@code image} and closes it. */
@@ -127,6 +194,10 @@ final class MediaSaver {
     }
 
     private Uri write(String ext, String mime, Writer writer, int token) {
+        return write(ext, mime, writer, null, token);
+    }
+
+    private Uri write(String ext, String mime, Writer writer, Fixup fixup, int token) {
         String name;
         synchronized (stamp) { name = "LUMEN_" + stamp.format(new Date()) + "." + ext; }
         ContentValues v = new ContentValues();
@@ -142,6 +213,13 @@ final class MediaSaver {
             try (OutputStream out = resolver.openOutputStream(uri)) {
                 if (out == null) throw new IOException("no output stream");
                 writer.write(out);
+            }
+            if (fixup != null) {
+                try {
+                    fixup.apply(uri);
+                } catch (IOException | RuntimeException e) {
+                    Log.w(CameraController.TAG, "EXIF for " + name + " failed; keeping the photo", e);
+                }
             }
             v.clear();
             v.put(MediaStore.MediaColumns.IS_PENDING, 0);

@@ -31,13 +31,26 @@ enum Mode {
     }
 
     Experiment recipe(Lens lens) {
+        return Experiment.parse(recipeText(lens));
+    }
+
+    /** The recipe in the Experiment text format (also the base of a "base = <mode>" experiment). */
+    String recipeText(Lens lens) {
         switch (this) {
-            case PHOTO: return Experiment.parse(lens.logical ? PHOTO_SAT : "");
-            case NIGHT: return Experiment.parse(String.format(Locale.US, NIGHT_MAIN, size(lens.jpegSize)));
-            case PRO: return Experiment.parse(PRO_MAIN);
-            case HIRES: return Experiment.parse(HIRES_MAIN);
+            case PHOTO: return lens.logical ? PHOTO_SAT : "";
+            case NIGHT: return String.format(Locale.US, NIGHT_MAIN, size(lens.jpegSize));
+            case PRO: return PRO_MAIN;
+            case HIRES: return HIRES_MAIN;
             default: throw new AssertionError(this);
         }
+    }
+
+    /** The mode with this enum name or label ("photo", "night", "pro", "hires", "108mp"), or null. */
+    static Mode named(String name) {
+        for (Mode m : values()) {
+            if (m.name().equalsIgnoreCase(name) || m.label.equalsIgnoreCase(name)) return m;
+        }
+        return null;
     }
 
     private static String size(Size s) { return s.getWidth() + "x" + s.getHeight(); }

@@ -31,7 +31,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Owns the Camera2 device and session. Every method hops onto one background thread,
@@ -50,6 +53,8 @@ final class CameraController {
          * capture ends when MediaSaver reports the save with the same token.
          */
         void onBusy(int token, String text);
+        /** Capture {@code token} ended without an image (failure, timeout or teardown). */
+        void onCaptureLost(int token);
         void onError(String message);
     }
 
@@ -62,10 +67,18 @@ final class CameraController {
             "org.codeaurora.qcamera3.iso_exp_priority.use_iso_value", Integer.class);
     /** Longest exposure the Pro preview uses; longer shutter speeds apply to the still only. */
     private static final long PREVIEW_MAX_EXPOSURE_NS = 125_000_000L;
+    /** Pro limits: ISO through the QTI keys (above 2000 is digital gain) and the longest shutter offered. */
+    private static final int MIN_ISO = 50, MAX_ISO = 6400;
+    private static final long MIN_EXPOSURE_NS = 125_000L, MAX_EXPOSURE_NS = 30_000_000_000L;
 
     // Still-capture state machine: lock focus, run AE precapture, then shoot.
     private static final int PREVIEW = 0, WAIT_LOCK = 1, WAIT_PRECAPTURE = 2, WAIT_NON_PRECAPTURE = 3, TAKING = 4;
     private static final long STATE_TIMEOUT_MS = 1500;
+    // AE/AF lock: give up waiting for focus and exposure to settle at the pressed point after this.
+    private static final long LOCK_TIMEOUT_MS = 3000;
+    // A preview frame this long at the analog ISO maximum means the preview AE ran out of range
+    // (camera 0's slowest AE target range is 12 fps, ~83 ms).
+    private static final long SATURATED_EXPOSURE_NS = 60_000_000L;
     /** Watchdog from shutter press to image (covers the AF/AE lock waits); multi-frame modes get more. */
     private static final long CAPTURE_TIMEOUT_MS = 12_000, SLOW_CAPTURE_TIMEOUT_MS = 25_000;
 
@@ -73,9 +86,13 @@ final class CameraController {
     private final Listener listener;
     private final MediaSaver saver;
 
+    /** Capture tokens are unique across controllers: a stopped one may still report its last capture. */
+    private static final AtomicInteger CAPTURE_SEQ = new AtomicInteger();
+
     private HandlerThread thread;
     private Handler bg;
     private Executor exec;
+    private volatile boolean stopped;
 
     // Camera-thread state.
     private int generation;          // bumped on close; stale callbacks compare against it
@@ -84,6 +101,25 @@ final class CameraController {
     private float zoom = 1f;
     private Integer manualIso;       // Pro: null = auto
     private Long manualExposureNs;   // Pro: null = auto
+    private double meteredProduct;   // Pro: ISO × seconds of the last settled auto-exposure preview frame, 0 = none
+    private boolean meterSaturated;  // that frame hit the preview AE limits: the scene needs at least meteredProduct
+    private Integer stillIso;        // Pro: the planned still ISO (see planStill), null = the HAL's choice
+    private Long stillExposureNs;    // Pro: the planned still exposure, null = the HAL's choice
+    // 3A state from preview results of the current epoch only. The epoch changes whenever the
+    // preview's 3A inputs change (tap, lock, EV, manual values); requests already in flight carry
+    // the old one, so their AF/AE states say nothing about the new settings.
+    private int epoch3a;
+    private int freshFrames;         // preview results of the current epoch so far
+    private Integer lastAfState, lastAeState;
+    private boolean pressQueued;     // shutter pressed after the image arrived but before the result
+    private Runnable queuedFocus;    // a tap in that same window, run when the capture ends
+    private boolean rawWanted;       // the RAW button (the recipe or file may override it, see wantRaw)
+    private boolean afTriggered;     // the capture in flight started an AF scan that unlock() must cancel
+    private int evSteps;             // AE compensation in lens.evStep units
+    private boolean aeLocked;        // AE/AF lock held at the tapped point
+    private boolean lockPending;     // lock AE once focus and exposure settle on the tapped point
+    private long lockRequestedAt;
+    private ShotInfo currentShot;
     private SurfaceTexture texture;
     private boolean raw;
     private CameraDevice device;
@@ -95,7 +131,6 @@ final class CameraController {
     private long stateSince;
     private int frames;
     private int shotOrientation;
-    private int captureSeq;
     private int pendingCapture;      // token of the capture in flight, 0 = none
     private final Runnable captureWatchdog = this::onCaptureTimeout;
     private final Map<Long, Image> rawImages = new HashMap<>();
@@ -121,21 +156,51 @@ final class CameraController {
 
     // ---------------------------------------------------------------- public API (any thread)
 
-    void start() {
-        if (thread != null) return;
+    /**
+     * Starts the camera thread. {@code previousClose} is the latch from the previous controller's
+     * {@link #stop()}: the camera is not reopened before that controller has closed it.
+     */
+    void start(CountDownLatch previousClose) {
+        if (thread != null || stopped) return;
         thread = new HandlerThread("camera");
         thread.start();
-        bg = new Handler(thread.getLooper());
-        exec = bg::post;
+        Handler h = new Handler(thread.getLooper());
+        bg = h;
+        exec = h::post;
+        if (previousClose != null && previousClose.getCount() > 0) {
+            h.post(() -> {
+                try {
+                    if (!previousClose.await(3, TimeUnit.SECONDS)) Log.w(TAG, "previous camera close still running");
+                } catch (InterruptedException ignored) { }
+            });
+        }
     }
 
-    void stop() {
-        if (thread == null) return;
-        bg.post(this::closeCamera);
-        thread.quitSafely();
-        try { thread.join(); } catch (InterruptedException ignored) { }
-        thread = null;
-        bg = null;
+    /**
+     * Closes the camera on the camera thread without blocking the caller: device.close() waits for
+     * the HAL (about 0.6 s after a 108MP session). The returned latch opens once the camera is closed.
+     * A stopped controller cannot be restarted; make a new one.
+     */
+    CountDownLatch stop() {
+        CountDownLatch closed = new CountDownLatch(1);
+        if (thread == null || stopped) {
+            closed.countDown();
+            return closed;
+        }
+        stopped = true;   // public calls are ignored from now on
+        HandlerThread t = thread;
+        Handler h = bg;
+        h.post(() -> {
+            try {
+                closeCamera();
+            } finally {
+                closed.countDown();
+            }
+            // Late device and session callbacks (onClosed, or onOpened from an open that raced the
+            // stop) still land on this thread, where the generation checks close or ignore them.
+            h.postDelayed(t::quitSafely, 2000);
+        });
+        return closed;
     }
 
     void open(Lens l, Mode m, SurfaceTexture st, boolean useRaw, float zoomRatio) {
@@ -144,15 +209,22 @@ final class CameraController {
             lens = l;
             mode = m;
             texture = st;
+            evSteps = 0;
+            aeLocked = false;
+            lockPending = false;
             zoom = clampZoom(zoomRatio);
             loadRecipe();
-            raw = (exp.raw != null ? exp.raw : useRaw && (fromFile || mode.allowsRaw(l))) && l.rawSize != null;
+            rawWanted = useRaw;
+            raw = wantRaw();
             openCamera();
         });
     }
 
     private void loadRecipe() {
-        Experiment file = Experiment.load(experimentFile);
+        Experiment file = Experiment.load(experimentFile, name -> {
+            Mode m = Mode.named(name);
+            return m == null ? null : m.recipeText(lens);
+        });
         for (String p : file.problems) Log.w(EXP_TAG, "experiment: " + p);
         if (!file.problems.isEmpty()) listener.onError("Experiment file: " + file.problems.get(0));
         fromFile = !file.isEmpty();
@@ -164,15 +236,33 @@ final class CameraController {
         }
     }
 
+    /**
+     * Rebuilds the session with or without the RAW stream. The new preview starts from continuous
+     * AF and whole-frame metering, so an AE/AF lock is dropped (the UI clears its lock too).
+     */
     void setRaw(boolean on) {
         post(() -> {
-            if (lens == null || device == null) return;
-            boolean want = on && lens.rawSize != null && (fromFile || mode.allowsRaw(lens));
-            if (want == raw) return;
-            raw = want;
-            closeSession();
-            createSession();
+            rawWanted = on;
+            if (lens == null || device == null) return;   // applied when the device opens
+            boolean want = wantRaw();
+            if (want != raw) {
+                raw = want;
+                aeLocked = false;
+                lockPending = false;
+                closeSession();
+                createSession();   // reports onOpened when configured
+                return;
+            }
+            // Nothing to rebuild (e.g. the experiment file fixes RAW): still drop the lock as the UI
+            // did, and tell it the session is ready again.
+            clearFocusLock();
+            if (session != null) listener.onOpened(lens, exp.previewSize != null ? exp.previewSize : lens.previewSize);
         });
+    }
+
+    /** RAW stream wanted for this session: the file's or recipe's setting, else the button. */
+    private boolean wantRaw() {
+        return (exp.raw != null ? exp.raw : rawWanted && (fromFile || mode.allowsRaw(lens))) && lens.rawSize != null;
     }
 
     /** Zoom ratio for lenses with CONTROL_ZOOM_RATIO (the logical back camera spans 0.6-10×). */
@@ -189,10 +279,21 @@ final class CameraController {
     /** Pro mode ISO and shutter; null means auto. Kept across camera re-opens. */
     void setManual(Integer iso, Long exposureNs) {
         post(() -> {
+            boolean changed = !java.util.Objects.equals(iso, manualIso) || !java.util.Objects.equals(exposureNs, manualExposureNs);
+            boolean wasManual = manualIso != null && manualExposureNs != null;
+            boolean nowManual = iso != null && exposureNs != null;
             manualIso = iso;
             manualExposureNs = exposureNs;
+            if (wasManual != nowManual) {
+                // The preview switches between manual values and full-auto metering: what was
+                // metered before says nothing about the scene now.
+                meteredProduct = 0;
+                meterSaturated = false;
+            }
             if (preview == null) return;
             applyManual(preview, true);
+            // Only a change of the preview request itself invalidates the AE state.
+            if (wasManual != nowManual || (nowManual && changed)) bump3a(false);
             if (state == PREVIEW) repeat();
         });
     }
@@ -206,81 +307,185 @@ final class CameraController {
 
     void takePicture() {
         post(() -> {
-            if (session == null || state != PREVIEW || pendingCapture != 0) return;
-            shotOrientation = jpegOrientation();
-            pendingCapture = ++captureSeq;
-            listener.onBusy(pendingCapture, "");
-            long timeout = (!fromFile && mode.busyText() != null ? SLOW_CAPTURE_TIMEOUT_MS : CAPTURE_TIMEOUT_MS)
-                    + (manualShutter() ? manualExposureNs / 1_000_000L : 0);
-            bg.postDelayed(captureWatchdog, timeout);
-            if (manualShutter()) {
-                captureStill();
-            } else if (lens.hasAf) {
-                preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
-                setState(WAIT_LOCK);
-                capture(preview.build(), previewCallback);
-                preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
-            } else {
-                setState(WAIT_LOCK);
+            if (session == null || pendingCapture != 0) return;
+            if (state != PREVIEW) {
+                // The last shot's image is in (so the UI re-armed) but its capture result is not:
+                // take this one as soon as it is (unlock()).
+                if (state == TAKING) pressQueued = true;
+                return;
             }
+            startCapture();
         });
     }
 
-    /** Tap to focus/meter at a normalised point of the portrait preview (0..1). */
-    void focusAt(float nx, float ny) {
+    private void startCapture() {
+        shotOrientation = jpegOrientation();
+        pendingCapture = CAPTURE_SEQ.incrementAndGet();
+        listener.onBusy(pendingCapture, "");
+        armWatchdog(manualShutter() ? manualExposureNs : 0);
+        afTriggered = false;
+        // With both Pro values manual, AE is off and there is nothing to wait for.
+        if (proAllManual() || (focusSettled() && exposureSettled())) {
+            // Like MIUI (AF_TRIGGER stays IDLE): no lock sequence when 3A has already settled.
+            captureStill();
+        } else if (lens.hasAf && !focusSettled()) {
+            // Scan for focus. Only results from the trigger on decide: in-flight frames would still
+            // report the state before the scan.
+            afTriggered = true;
+            bump3a(false);
+            setState(WAIT_LOCK);
+            repeat();
+            preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+            capture(preview.build(), previewCallback);
+            preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+        } else {
+            // Focus is held (or there is no AF): wait for exposure only, without restarting AF.
+            setState(WAIT_LOCK);
+        }
+    }
+
+    /** Focus has settled per a result of the current 3A epoch (always true without AF). */
+    private boolean focusSettled() {
+        return !lens.hasAf || (lastAfState != null
+                && (lastAfState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED
+                    || lastAfState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED));
+    }
+
+    /** Exposure has settled per a result of the current 3A epoch; no result yet means unknown. */
+    private boolean exposureSettled() {
+        return lastAeState != null && (lastAeState == CaptureResult.CONTROL_AE_STATE_CONVERGED
+                || lastAeState == CaptureResult.CONTROL_AE_STATE_LOCKED
+                || lastAeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED);
+    }
+
+    /**
+     * The preview's 3A inputs changed: from now on only results of requests built after this call
+     * count for 3A decisions (instant capture, AE/AF lock, Pro metering).
+     */
+    private void bump3a(boolean afInputsChanged) {
+        epoch3a++;
+        freshFrames = 0;
+        if (afInputsChanged) lastAfState = null;
+        lastAeState = null;
+        if (preview != null) preview.setTag(epoch3a);
+    }
+
+    private boolean fresh(CaptureResult r) {
+        Object tag = r.getRequest().getTag();
+        return tag instanceof Integer && (Integer) tag == epoch3a;
+    }
+
+    /** (Re)starts the capture watchdog; multi-frame modes and long exposures get more time. */
+    private void armWatchdog(long exposureNs) {
+        long timeout = (!fromFile && mode.busyText() != null ? SLOW_CAPTURE_TIMEOUT_MS : CAPTURE_TIMEOUT_MS)
+                + exposureNs / 1_000_000L;
+        bg.removeCallbacks(captureWatchdog);
+        bg.postDelayed(captureWatchdog, timeout);
+    }
+
+    /** Exposure compensation in lens.evStep units (clamped to the lens range). */
+    void setEv(int steps) {
         post(() -> {
-            if (session == null || state != PREVIEW) return;
-            Rect a = lens.activeArray;
-            float x = lens.isFront() ? 1 - nx : nx;   // front preview is mirrored
-            float sx, sy;
-            switch (lens.sensorOrientation) {
-                case 90: sx = ny; sy = 1 - x; break;
-                case 180: sx = 1 - x; sy = 1 - ny; break;
-                case 270: sx = 1 - ny; sy = x; break;
-                default: sx = x; sy = ny;
-            }
-            int half = (int) (Math.min(a.width(), a.height()) * 0.08f);
-            int cx = a.left + (int) (sx * a.width()), cy = a.top + (int) (sy * a.height());
-            Rect r = new Rect(Math.max(a.left, cx - half), Math.max(a.top, cy - half),
-                    Math.min(a.right, cx + half), Math.min(a.bottom, cy + half));
-            MeteringRectangle[] m = { new MeteringRectangle(r, MeteringRectangle.METERING_WEIGHT_MAX - 1) };
-            if (lens.maxAfRegions > 0) preview.set(CaptureRequest.CONTROL_AF_REGIONS, m);
-            if (lens.maxAeRegions > 0) preview.set(CaptureRequest.CONTROL_AE_REGIONS, m);
-            if (lens.hasAf) {
-                preview.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
-                repeat();
-                preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
-                capture(preview.build(), previewCallback);
-                preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
-            } else {
-                repeat();
-            }
+            if (lens == null) return;
+            evSteps = Math.max(lens.evRange.getLower(), Math.min(lens.evRange.getUpper(), steps));
+            if (preview == null) return;
+            preview.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps);
+            bump3a(false);
+            if (state == PREVIEW) repeat();
         });
     }
 
-    /** Back to continuous AF and whole-frame metering. */
+    /**
+     * Tap to focus/meter at a normalised point of the portrait preview (0..1). With {@code lock},
+     * exposure is locked as soon as focus and exposure have settled there (AE/AF lock).
+     */
+    void focusAt(float nx, float ny, boolean lock) {
+        post(() -> {
+            if (session == null) return;
+            if (state != PREVIEW) {
+                // The UI only allows taps between a shot's image and its result (it re-armed):
+                // apply the tap when the capture ends.
+                if (state == TAKING && pendingCapture == 0) queuedFocus = () -> doFocus(nx, ny, lock);
+                return;
+            }
+            doFocus(nx, ny, lock);
+        });
+    }
+
+    private void doFocus(float nx, float ny, boolean lock) {
+        aeLocked = false;
+        lockPending = lock;
+        lockRequestedAt = SystemClock.elapsedRealtime();
+        preview.set(CaptureRequest.CONTROL_AE_LOCK, false);
+        Rect a = lens.activeArray;
+        float x = lens.isFront() ? 1 - nx : nx;   // front preview is mirrored
+        float sx, sy;
+        switch (lens.sensorOrientation) {
+            case 90: sx = ny; sy = 1 - x; break;
+            case 180: sx = 1 - x; sy = 1 - ny; break;
+            case 270: sx = 1 - ny; sy = x; break;
+            default: sx = x; sy = ny;
+        }
+        int half = (int) (Math.min(a.width(), a.height()) * 0.08f);
+        int cx = a.left + (int) (sx * a.width()), cy = a.top + (int) (sy * a.height());
+        Rect r = new Rect(Math.max(a.left, cx - half), Math.max(a.top, cy - half),
+                Math.min(a.right, cx + half), Math.min(a.bottom, cy + half));
+        MeteringRectangle[] m = { new MeteringRectangle(r, MeteringRectangle.METERING_WEIGHT_MAX - 1) };
+        if (lens.maxAfRegions > 0) preview.set(CaptureRequest.CONTROL_AF_REGIONS, m);
+        if (lens.maxAeRegions > 0) preview.set(CaptureRequest.CONTROL_AE_REGIONS, m);
+        if (lens.hasAf) preview.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
+        bump3a(true);
+        if (lens.hasAf) {
+            repeat();
+            preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+            capture(preview.build(), previewCallback);
+            preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+        } else {
+            repeat();
+        }
+    }
+
+    /**
+     * Back to continuous AF, whole-frame metering, no lock and no exposure compensation. Applied
+     * whatever the state: during a capture the cleared request takes over when it ends (unlock()).
+     */
     void resetFocus() {
         post(() -> {
-            if (session == null || state != PREVIEW) return;
-            preview.set(CaptureRequest.CONTROL_AF_REGIONS, null);
-            preview.set(CaptureRequest.CONTROL_AE_REGIONS, null);
-            if (lens.hasAf) {
+            evSteps = 0;
+            queuedFocus = null;
+            if (preview != null) preview.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0);
+            clearFocusLock();
+        });
+    }
+
+    /** Continuous AF and whole-frame metering without a lock; EV is left alone. */
+    private void clearFocusLock() {
+        aeLocked = false;
+        lockPending = false;
+        if (preview == null) return;   // startPreview starts from the cleared state
+        boolean live = session != null && state == PREVIEW;
+        preview.set(CaptureRequest.CONTROL_AE_LOCK, false);
+        preview.set(CaptureRequest.CONTROL_AF_REGIONS, null);
+        preview.set(CaptureRequest.CONTROL_AE_REGIONS, null);
+        if (lens.hasAf) {
+            if (live) {
                 preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
                 capture(preview.build(), null);
                 preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
-                if (lens.hasContinuousAf) {
-                    preview.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-                }
             }
-            repeat();
-        });
+            if (lens.hasContinuousAf) {
+                preview.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+            }
+        }
+        bump3a(true);
+        if (live) repeat();
     }
 
     // ---------------------------------------------------------------- camera thread
 
     private void post(Runnable r) {
         Handler h = bg;
-        if (h != null) h.post(r);
+        if (h != null && !stopped) h.post(r);
     }
 
     private void openCamera() {
@@ -290,6 +495,7 @@ final class CameraController {
                 @Override public void onOpened(CameraDevice d) {
                     if (gen != generation) { d.close(); return; }
                     device = d;
+                    raw = wantRaw();   // the RAW button may have changed while opening
                     createSession();
                 }
                 @Override public void onDisconnected(CameraDevice d) {
@@ -392,7 +598,12 @@ final class CameraController {
             preview.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
         }
         if (lens.zoomRange != null) preview.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
+        preview.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps);
+        preview.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked);
         applyManual(preview, true);
+        bump3a(true);
+        meteredProduct = 0;
+        meterSaturated = false;
         if (!exp.preview.isEmpty()) {
             List<String> errors = new ArrayList<>();
             Experiment.apply(preview, exp.preview, errors);
@@ -406,19 +617,50 @@ final class CameraController {
         return mode == Mode.PRO && !fromFile && manualExposureNs != null;
     }
 
+    private boolean proAllManual() {
+        return manualShutter() && manualIso != null;
+    }
+
+    /** Pro with exactly one of ISO and shutter on auto: Lumen meters and computes the other. */
+    private boolean proMetering() {
+        return mode == Mode.PRO && !fromFile && (manualIso == null) != (manualExposureNs == null);
+    }
+
+    /** Pro keeps metering its auto preview frames (manual frames are skipped in meter()). */
+    private boolean proMeters() {
+        return mode == Mode.PRO && !fromFile;
+    }
+
+    private int analogMaxIso() {
+        Integer m = lens.chars.get(android.hardware.camera2.CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY);
+        return m != null && m > 0 ? m : 2000;
+    }
+
     /**
      * MIUI's Pro algorithm (miui-hal-spec.md 3.6): ISO through the Qualcomm priority keys (never
-     * SENSOR_SENSITIVITY, which caps at 2000), exposure through CONTROL_MODE=OFF + exposure time,
-     * and exposure priority with auto ISO. The preview clamps exposure to 125 ms and raises a manual
-     * ISO to keep roughly the same brightness.
+     * SENSOR_SENSITIVITY, which caps at 2000), exposure through CONTROL_MODE=OFF + exposure time.
+     *
+     * <p>With both values manual the preview uses them, clamping exposure to 125 ms and raising the
+     * ISO to keep roughly the same brightness. With one value on auto the preview runs full auto
+     * exposure, so Lumen can meter the scene, and the still gets the other value computed from that
+     * metering ({@link #planStill}). The HAL's own priority modes fall short: ISO priority stops at
+     * ~83 ms (the slowest AE range is 12 fps) and shutter priority at ISO 2000 (device-results.md).
      */
     private void applyManual(CaptureRequest.Builder b, boolean forPreview) {
         if (mode != Mode.PRO || fromFile) return;
-        Integer iso = manualIso;
-        Long exposure = manualExposureNs;
-        if (forPreview && exposure != null && exposure > PREVIEW_MAX_EXPOSURE_NS) {
-            if (iso != null) iso = (int) Math.min(6400, iso * (double) exposure / PREVIEW_MAX_EXPOSURE_NS);
-            exposure = PREVIEW_MAX_EXPOSURE_NS;
+        Integer iso;
+        Long exposure;
+        if (forPreview) {
+            boolean bothManual = manualIso != null && manualExposureNs != null;
+            iso = bothManual ? manualIso : null;
+            exposure = bothManual ? manualExposureNs : null;
+            if (exposure != null && exposure > PREVIEW_MAX_EXPOSURE_NS) {
+                iso = (int) Math.min(MAX_ISO, iso * (double) exposure / PREVIEW_MAX_EXPOSURE_NS);
+                exposure = PREVIEW_MAX_EXPOSURE_NS;
+            }
+        } else {
+            iso = stillIso;
+            exposure = stillExposureNs;
         }
         int select = 0;
         long priority = 0;
@@ -439,6 +681,55 @@ final class CameraController {
         }
         b.set(CaptureRequest.CONTROL_MODE, exposure != null ? CaptureRequest.CONTROL_MODE_OFF : CaptureRequest.CONTROL_MODE_AUTO);
         b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure);
+    }
+
+    /**
+     * Sets {@link #stillIso} and {@link #stillExposureNs} for the next Pro still: manual values as
+     * set, and a value left on auto computed so that ISO × exposure matches the metered auto
+     * exposure. Without a metering yet, the auto value stays with the HAL.
+     */
+    private void planStill() {
+        stillIso = manualIso;
+        stillExposureNs = manualExposureNs;
+        if (!proMetering() || meteredProduct <= 0) return;
+        if (manualIso != null) {
+            // ISO priority. A saturated metering is a lower bound, so the shot may be dark; the
+            // status line marks the shutter with "≥".
+            stillExposureNs = Math.max(MIN_EXPOSURE_NS,
+                    Math.min(MAX_EXPOSURE_NS, Math.round(meteredProduct / manualIso * 1e9)));
+        } else {
+            long iso = Math.round(meteredProduct * 1e9 / manualExposureNs);
+            // Shutter priority. When the preview AE ran out of range the metering only says "at
+            // least"; the HAL's own exposure priority still gets the ISO right up to its analog
+            // maximum (device-results.md), so leave the ISO to it unless even the lower bound
+            // needs more.
+            if (meterSaturated && iso <= analogMaxIso()) {
+                stillIso = null;
+                return;
+            }
+            stillIso = (int) Math.max(MIN_ISO, Math.min(MAX_ISO, iso));
+        }
+    }
+
+    /**
+     * Records ISO × exposure of a settled auto-exposure preview frame (digital boost included), and
+     * whether the preview AE was at its limits (then the scene needs at least that much).
+     */
+    private void meter(CaptureResult r) {
+        Integer control = r.getRequest().get(CaptureRequest.CONTROL_MODE);
+        if (control == null || control != CaptureRequest.CONTROL_MODE_AUTO) return;   // a manual frame
+        Integer ae = r.get(CaptureResult.CONTROL_AE_STATE);
+        if (ae != null && ae != CaptureResult.CONTROL_AE_STATE_CONVERGED
+                && ae != CaptureResult.CONTROL_AE_STATE_LOCKED
+                && ae != CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED) return;
+        Integer iso = r.get(CaptureResult.SENSOR_SENSITIVITY);
+        Long t = r.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+        if (iso == null || t == null || iso <= 0 || t <= 0) return;
+        Integer boost = r.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
+        double gain = boost != null && boost > 100 ? boost / 100.0 : 1;
+        meteredProduct = iso * gain * t / 1e9;
+        meterSaturated = (ae != null && ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED)
+                || (iso >= analogMaxIso() * 0.95 && t >= SATURATED_EXPOSURE_NS);
     }
 
     /** Qualcomm iso_exp_priority codes: 2..7 = ISO 100..3200, 8 = the value in use_iso_value. */
@@ -529,9 +820,35 @@ final class CameraController {
 
     private void process(CaptureResult r) {
         Integer ae = r.get(CaptureResult.CONTROL_AE_STATE);
+        boolean total = r instanceof TotalCaptureResult;
+        boolean fresh = fresh(r);
+        // Pro metering continues through the lock/precapture wait, so a shot that waited for AE
+        // is planned from the converged exposure rather than from before the press.
+        if (total && fresh && state != PREVIEW && state != TAKING && proMeters()) meter(r);
+        // The lock/precapture waits decide on whole results of the current epoch only, so the
+        // frame that releases the shot has been metered and is not from before the press.
+        if ((state == WAIT_LOCK || state == WAIT_PRECAPTURE || state == WAIT_NON_PRECAPTURE)
+                && !(total && fresh) && !timedOut()) return;
         switch (state) {
             case PREVIEW:
-                if (r instanceof TotalCaptureResult) {
+                if (total) {
+                    if (fresh) {
+                        freshFrames++;
+                        Integer af = r.get(CaptureResult.CONTROL_AF_STATE);
+                        if (af != null) lastAfState = af;
+                        if (ae != null) lastAeState = ae;
+                        if (proMeters()) meter(r);
+                    }
+                    if (lockPending && ((fresh && lockReady(ae))
+                            || SystemClock.elapsedRealtime() - lockRequestedAt > LOCK_TIMEOUT_MS)) {
+                        Log.i(TAG, String.format(Locale.US, "AE/AF lock after %d ms (%s, %d fresh frames)",
+                                SystemClock.elapsedRealtime() - lockRequestedAt,
+                                fresh && lockReady(ae) ? "settled" : "timeout", freshFrames));
+                        lockPending = false;
+                        aeLocked = true;
+                        preview.set(CaptureRequest.CONTROL_AE_LOCK, true);
+                        repeat();
+                    }
                     frames++;
                     if (fromFile && !dumpedPreview && frames > 10) {
                         // What the HAL reports by default, once per session (after 3A settles a little).
@@ -543,7 +860,7 @@ final class CameraController {
                 break;
             case WAIT_LOCK: {
                 Integer af = r.get(CaptureResult.CONTROL_AF_STATE);
-                boolean locked = !lens.hasAf || af == null
+                boolean locked = !lens.hasAf || !afTriggered || af == null
                         || af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
                         || af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
                         || timedOut();
@@ -564,11 +881,32 @@ final class CameraController {
                 }
                 break;
             case WAIT_NON_PRECAPTURE:
-                if (ae == null || ae != CaptureResult.CONTROL_AE_STATE_PRECAPTURE || timedOut()) captureStill();
+                if (ae == null || ae != CaptureResult.CONTROL_AE_STATE_PRECAPTURE || timedOut()) {
+                    boolean settled = total && fresh && ae != null && (ae == CaptureResult.CONTROL_AE_STATE_CONVERGED
+                            || ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+                            || ae == CaptureResult.CONTROL_AE_STATE_LOCKED);
+                    // AE never settled: a Pro metering from before the press may be of another
+                    // scene, so leave the auto value to the HAL.
+                    if (!settled && proMetering()) meteredProduct = 0;
+                    captureStill();
+                }
                 break;
             default:
                 break;
         }
+    }
+
+    /**
+     * AE/AF lock evidence from a result of the current epoch: the tap's AF scan has finished
+     * (AUTO mode, so a LOCKED state) and AE has re-converged on the tapped point. A few frames are
+     * required because AE reports on stats a frame or two behind the new metering region.
+     */
+    private boolean lockReady(Integer ae) {
+        boolean focused = !lens.hasAf || (lastAfState != null
+                && (lastAfState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+                    || lastAfState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED));
+        return focused && freshFrames >= 3 && ae != null && (ae == CaptureResult.CONTROL_AE_STATE_CONVERGED
+                || ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED);
     }
 
     private void runPrecapture() {
@@ -598,9 +936,12 @@ final class CameraController {
         b.set(CaptureRequest.CONTROL_AF_MODE, preview.get(CaptureRequest.CONTROL_AF_MODE));
         b.set(CaptureRequest.CONTROL_AF_REGIONS, preview.get(CaptureRequest.CONTROL_AF_REGIONS));
         b.set(CaptureRequest.CONTROL_AE_REGIONS, preview.get(CaptureRequest.CONTROL_AE_REGIONS));
+        b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps);
+        b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked);
         b.set(CaptureRequest.JPEG_ORIENTATION, shotOrientation);
         b.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
         if (lens.zoomRange != null) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
+        planStill();
         applyManual(b, false);
         if (!exp.still.isEmpty()) {
             List<String> errors = new ArrayList<>();
@@ -609,17 +950,31 @@ final class CameraController {
         }
         stillRequestedNs = SystemClock.elapsedRealtimeNanos();
         final boolean logStill = fromFile;
+        boolean pro = mode == Mode.PRO && !fromFile;
+        long exposureNs = pro && stillExposureNs != null ? stillExposureNs : 0;
+        armWatchdog(exposureNs);
+        final ShotInfo shot = new ShotInfo(lens, shotOrientation, System.currentTimeMillis(),
+                !pro || (manualIso == null && manualExposureNs == null) ? ShotInfo.PROGRAM_AUTO
+                        : manualExposureNs != null && manualIso == null ? ShotInfo.PROGRAM_SHUTTER_PRIORITY
+                        : ShotInfo.PROGRAM_MANUAL);
+        currentShot = shot;
         String busy = fromFile ? null : mode.busyText();
-        if (busy == null && manualExposureNs != null && manualShutter() && manualExposureNs >= 1_000_000_000L) {
-            busy = String.format(Locale.US, "Exposing %.0f s…", manualExposureNs / 1e9);
+        if (busy == null && exposureNs >= 1_000_000_000L) {
+            busy = String.format(Locale.US, "Exposing %.0f s…", exposureNs / 1e9);
         }
         if (busy != null) listener.onBusy(token, busy);
+        if (pro && (stillIso != null || stillExposureNs != null)) {
+            Log.i(TAG, String.format(Locale.US, "Pro plan: ISO %s%s, exposure %s ns%s (metered %.4f ISO·s)",
+                    stillIso, manualIso == null ? " (auto)" : "", stillExposureNs,
+                    manualExposureNs == null ? " (auto)" : "", meteredProduct));
+        }
         capture(b.build(), new CameraCaptureSession.CaptureCallback() {
             @Override public void onCaptureStarted(CameraCaptureSession s, CaptureRequest r, long ts, long frame) {
                 listener.onShutter();
             }
             @Override public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult result) {
                 if (s != session) return;   // a superseded session (e.g. RAW toggled); its state is gone
+                shot.result = result;
                 Log.i(TAG, String.format(Locale.US, "%s still on camera %s: result after %d ms, ISO %s, %s ns",
                         mode.label, lens.id, (SystemClock.elapsedRealtimeNanos() - stillRequestedNs) / 1_000_000,
                         result.get(CaptureResult.SENSOR_SENSITIVITY), result.get(CaptureResult.SENSOR_EXPOSURE_TIME)));
@@ -654,26 +1009,45 @@ final class CameraController {
         if (token == 0 || token != pendingCapture) return;
         pendingCapture = 0;
         bg.removeCallbacks(captureWatchdog);
+        listener.onCaptureLost(token);
         listener.onBusy(token, null);
         if (error != null) listener.onError(error);
     }
 
+    /** The watchdog: the image, or the result after an early image, never came. */
     private void onCaptureTimeout() {
-        if (pendingCapture == 0) return;
-        Log.w(TAG, "capture " + pendingCapture + " timed out in state " + state);
-        endCapture(pendingCapture, "Capture timed out");
+        if (pendingCapture != 0) {
+            Log.w(TAG, "capture " + pendingCapture + " timed out in state " + state);
+            endCapture(pendingCapture, "Capture timed out");
+        } else if (state == PREVIEW) {
+            return;
+        } else {
+            Log.w(TAG, "capture result timed out in state " + state);
+        }
         if (state != PREVIEW) unlock();
     }
 
     private void unlock() {
         if (session == null) return;
-        if (lens.hasAf) {
+        // Only cancel a scan this capture started: a cancel in continuous AF restarts the search.
+        if (lens.hasAf && afTriggered) {
+            afTriggered = false;
             preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
             capture(preview.build(), null);
             preview.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
         }
+        if (pendingCapture == 0) bg.removeCallbacks(captureWatchdog);   // image and result both in
         setState(PREVIEW);
         repeat();
+        if (queuedFocus != null) {
+            Runnable f = queuedFocus;
+            queuedFocus = null;
+            f.run();
+        }
+        if (pressQueued) {
+            pressQueued = false;
+            if (pendingCapture == 0) startCapture();
+        }
     }
 
     private void onStill(ImageReader r) {
@@ -683,23 +1057,35 @@ final class CameraController {
             // The image is here: the saver reports the end of this capture with the same token.
             token = pendingCapture;
             pendingCapture = 0;
-            bg.removeCallbacks(captureWatchdog);
+            // Before the capture result, the watchdog keeps guarding it (see onCaptureTimeout).
+            if (state == PREVIEW) bg.removeCallbacks(captureWatchdog);
             if (fromFile) {
                 Log.i(EXP_TAG, String.format(Locale.US, "still image %dx%d fmt=0x%x after %d ms",
                         img.getWidth(), img.getHeight(), img.getFormat(),
                         (SystemClock.elapsedRealtimeNanos() - stillRequestedNs) / 1_000_000));
             }
+            ShotInfo shot = currentShot != null ? currentShot
+                    : new ShotInfo(lens, shotOrientation, System.currentTimeMillis(), ShotInfo.PROGRAM_AUTO);
             if (img.getFormat() == ImageFormat.YUV_420_888) {
-                saver.saveYuvAsJpeg(toNv21(img, exp.swapChroma), img.getWidth(), img.getHeight(), shotOrientation, token);
+                // Lumen encodes these itself: the shutter stays busy until the encode is done, so at
+                // most one large frame is in memory.
+                saver.saveYuvAsJpeg(toNv21(img, exp.swapChroma), img.getWidth(), img.getHeight(), shot, token);
                 return;
             }
             ByteBuffer buf = img.getPlanes()[0].getBuffer();
             byte[] data = new byte[buf.remaining()];
             buf.get(data);
             saver.saveJpeg(data, token);
+            // A HAL JPEG is small and already encoded: re-arm the shutter now rather than after the
+            // write (a press before this shot's result arrives is queued, see takePicture). With RAW
+            // on, wait for the save so the DNG of this shot is not cut off.
+            if (!raw) listener.onBusy(token, null);
         } catch (OutOfMemoryError e) {
             Log.e(TAG, "still too large for memory", e);
-            if (token != 0) listener.onBusy(token, null);
+            if (token != 0) {
+                listener.onCaptureLost(token);
+                listener.onBusy(token, null);
+            }
             listener.onError("Out of memory handling the still image");
         }
     }
@@ -758,27 +1144,53 @@ final class CameraController {
         return (lens.sensorOrientation + d + 360) % 360;
     }
 
+    private static String shutterText(Long ns) {
+        if (ns == null) return "?";
+        return ns >= 500_000_000L ? String.format(Locale.US, "%.1fs", ns / 1e9) : "1/" + Math.round(1e9 / ns);
+    }
+
     private String status(CaptureResult r) {
         Integer iso = r.get(CaptureResult.SENSOR_SENSITIVITY);
         Long exp = r.get(CaptureResult.SENSOR_EXPOSURE_TIME);
         Float fd = r.get(CaptureResult.LENS_FOCUS_DISTANCE);
-        String shutter = exp == null ? "?" : exp >= 500_000_000L
-                ? String.format(Locale.US, "%.1fs", exp / 1e9)
-                : "1/" + Math.round(1e9 / exp);
+        String shutter = shutterText(exp);
+        String isoText = iso == null ? "?" : String.valueOf(iso);
+        if (proMetering() && meteredProduct > 0) {
+            // One value on auto: show what the still will use ("A" marks the computed value, "≥"
+            // a metering at the preview's limits) and how far a clamped value leaves the shot from
+            // the metered exposure.
+            planStill();
+            isoText = stillIso == null ? "auto" : stillIso + (manualIso == null ? " A" : "");
+            shutter = shutterText(stillExposureNs) + (manualExposureNs == null ? " A" : "");
+            if (meterSaturated && manualIso != null) shutter = "≥" + shutter;
+            if (stillIso != null && stillExposureNs != null) {
+                double ev = Math.log(stillIso * (stillExposureNs / 1e9) / meteredProduct) / Math.log(2);
+                if (Math.abs(ev) >= 0.3) shutter += String.format(Locale.US, " %+.1f EV", ev);
+            }
+        }
         Float z = r.get(CaptureResult.CONTROL_ZOOM_RATIO);
         String where = lens.logical
                 ? String.format(Locale.US, "%.1f×", z != null ? z : zoom)
                 : lens.label;
         return String.format(Locale.US, "%s %s · id %s · ISO %s · %s%s",
-                fromFile ? "Exp" : mode.label, where, lens.id, iso == null ? "?" : iso, shutter,
+                fromFile ? "Exp" : mode.label, where, lens.id, isoText, shutter,
                 fd == null || !lens.hasAf ? "" : String.format(Locale.US, " · %.0fcm", fd > 0 ? 100 / fd : 999));
     }
 
     private void closeSession() {
         endCapture(pendingCapture, null);   // its image can no longer arrive
+        pressQueued = false;
+        queuedFocus = null;
+        bg.removeCallbacks(captureWatchdog);
         if (session != null) { session.close(); session = null; }
         if (jpegReader != null) { jpegReader.close(); jpegReader = null; }
-        if (rawReader != null) { rawReader.close(); rawReader = null; }
+        if (rawReader != null) {
+            // Closing a reader closes its images, and the saver may still be writing one to a DNG:
+            // close it on the saver thread, after the queued saves.
+            rawReader.setOnImageAvailableListener(null, null);
+            saver.closeAfterSaves(rawReader);
+            rawReader = null;
+        }
         if (extraYuvReader != null) { extraYuvReader.close(); extraYuvReader = null; }
         for (Image i : rawImages.values()) i.close();
         rawImages.clear();

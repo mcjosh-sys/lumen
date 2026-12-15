@@ -31,6 +31,8 @@ import java.util.Locale;
  * preview.size = 1440x1080                   preview stream size override
  * extra.yuv    = 1600x1200                   extra YUV stream in the session, fed by the preview
  * still.swapChroma = on                      the HAL's YUV still has Cb/Cr swapped (vili night mode)
+ * base         = photo | night | pro | hires  start from that mode's built-in recipe; the file's
+ *                                             lines are added after it (later lines win)
  * camera       = 0                           open this camera id (overrides the lens chips)
  * raw          = on | off                    RAW stream on/off (overrides the RAW button)
  * all.&lt;key&gt;:&lt;type&gt; = &lt;value&gt;               session parameter AND every preview/still request
@@ -66,6 +68,7 @@ final class Experiment {
     Integer stillMaxImages;
     Size previewSize;
     String cameraId;
+    String base;
     Boolean raw;
     Boolean stillWithPreview;
     Integer stillTemplate;
@@ -75,7 +78,7 @@ final class Experiment {
     boolean isEmpty() {
         return session.isEmpty() && preview.isEmpty() && still.isEmpty() && sessionType == null
                 && stillSize == null && stillFormat == null && stillUsage == null && stillMaxImages == null
-                && previewSize == null && cameraId == null && raw == null
+                && previewSize == null && cameraId == null && base == null && raw == null
                 && stillWithPreview == null && stillTemplate == null && extraYuv == null && !swapChroma;
     }
 
@@ -83,7 +86,7 @@ final class Experiment {
         return session.size() + preview.size() + still.size()
                 + (sessionType != null ? 1 : 0) + (stillSize != null ? 1 : 0) + (stillFormat != null ? 1 : 0)
                 + (stillUsage != null ? 1 : 0) + (stillMaxImages != null ? 1 : 0) + (previewSize != null ? 1 : 0)
-                + (cameraId != null ? 1 : 0) + (raw != null ? 1 : 0)
+                + (cameraId != null ? 1 : 0) + (base != null ? 1 : 0) + (raw != null ? 1 : 0)
                 + (stillWithPreview != null ? 1 : 0) + (stillTemplate != null ? 1 : 0) + (extraYuv != null ? 1 : 0)
                 + (swapChroma ? 1 : 0);
     }
@@ -97,6 +100,49 @@ final class Experiment {
             e.problems.add(file + ": " + ex.getMessage());
         }
         return e;
+    }
+
+    /**
+     * Loads an experiment file whose "base = &lt;mode&gt;" line (if any) is resolved by
+     * {@code baseRecipe} (mode name to recipe text, null if unknown): the base recipe's lines come
+     * first, so the file only lists what it adds or overrides.
+     */
+    static Experiment load(File file, java.util.function.Function<String, String> baseRecipe) {
+        Experiment e = new Experiment();
+        if (file == null || !file.isFile()) return e;
+        String text;
+        try {
+            text = new String(java.nio.file.Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+        } catch (IOException ex) {
+            e.problems.add(file + ": " + ex.getMessage());
+            return e;
+        }
+        e.parseText(text);
+        if (e.base == null) return e;
+        String prefix;
+        try {
+            prefix = baseRecipe.apply(e.base);
+        } catch (RuntimeException ex) {
+            prefix = null;
+        }
+        if (prefix == null) {
+            e.problems.add("base '" + e.base + "' is unknown or not available on this camera; ignored");
+            return e;
+        }
+        // Base first, then the file (a bad file line only skips that line, as without a base).
+        // Parsed separately so problems keep the file's own line numbers.
+        Experiment combined = new Experiment();
+        combined.parseText(prefix);
+        combined.parseText(text);
+        return combined;
+    }
+
+    private void parseText(String text) {
+        try {
+            parse(new BufferedReader(new java.io.StringReader(text)));
+        } catch (IOException ex) {
+            throw new IllegalStateException(ex);
+        }
     }
 
     /** Parses a built-in recipe. Recipes are fixed text, so any problem is a programming error. */
@@ -150,6 +196,9 @@ final class Experiment {
                 return;
             case "camera":
                 cameraId = rhs;
+                return;
+            case "base":
+                base = rhs;
                 return;
             case "raw":
                 raw = parseBool(rhs);
