@@ -1,0 +1,274 @@
+package com.mcjosh.lumen;
+
+import android.graphics.ImageFormat;
+import android.hardware.camera2.CaptureRequest;
+import android.util.Size;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Developer experiments loaded from a text file each time a camera opens, so vendor-tag
+ * hypotheses can be tested on the device without rebuilding. Lines:
+ *
+ * <pre>
+ * # comment
+ * session.type = 0x8001                      operating mode passed as the SessionConfiguration type
+ * still.size   = 12000x9000                  still stream size override
+ * still.format = jpeg | yuv                  still stream format override
+ * still.usage  = cpu_read_often,video_encode  ImageReader usage flags (video_encode makes the
+ *                                             consumer non-flexible, so cameraserver won't round it)
+ * still.maxImages = 1
+ * still.withPreview = on | off              also target the preview surface in the still request
+ * still.template = still | zsl | preview | manual   capture template for the still request
+ * preview.size = 1440x1080                   preview stream size override
+ * extra.yuv    = 1600x1200                   extra YUV stream in the session, fed by the preview
+ * camera       = 0                           open this camera id (overrides the lens chips)
+ * raw          = on | off                    RAW stream on/off (overrides the RAW button)
+ * all.&lt;key&gt;:&lt;type&gt; = &lt;value&gt;               session parameter AND every preview/still request
+ * session.&lt;key&gt;:&lt;type&gt; = &lt;value&gt;           session parameter
+ * preview.&lt;key&gt;:&lt;type&gt; = &lt;value&gt;           added to every preview request
+ * still.&lt;key&gt;:&lt;type&gt;   = &lt;value&gt;           added to the still capture request
+ * </pre>
+ *
+ * Types follow the HAL storage type: byte, int, long, float, double, bool (marshals to a byte),
+ * int[] / long[] / float[] / byte[] (comma-separated), str (UTF-8 bytes plus a NUL, as byte[]).
+ */
+final class Experiment {
+    static final class Entry {
+        final CaptureRequest.Key<Object> key;
+        final Object value;
+        final String text;
+
+        Entry(CaptureRequest.Key<Object> key, Object value, String text) {
+            this.key = key;
+            this.value = value;
+            this.text = text;
+        }
+    }
+
+    final List<Entry> session = new ArrayList<>();
+    final List<Entry> preview = new ArrayList<>();
+    final List<Entry> still = new ArrayList<>();
+    final List<String> problems = new ArrayList<>();
+    Integer sessionType;
+    Size stillSize;
+    Integer stillFormat;
+    Long stillUsage;
+    Integer stillMaxImages;
+    Size previewSize;
+    String cameraId;
+    Boolean raw;
+    Boolean stillWithPreview;
+    Integer stillTemplate;
+    Size extraYuv;
+
+    boolean isEmpty() {
+        return session.isEmpty() && preview.isEmpty() && still.isEmpty() && sessionType == null
+                && stillSize == null && stillFormat == null && stillUsage == null && stillMaxImages == null
+                && previewSize == null && cameraId == null && raw == null
+                && stillWithPreview == null && stillTemplate == null && extraYuv == null;
+    }
+
+    int entryCount() {
+        return session.size() + preview.size() + still.size()
+                + (sessionType != null ? 1 : 0) + (stillSize != null ? 1 : 0) + (stillFormat != null ? 1 : 0)
+                + (stillUsage != null ? 1 : 0) + (stillMaxImages != null ? 1 : 0) + (previewSize != null ? 1 : 0)
+                + (cameraId != null ? 1 : 0) + (raw != null ? 1 : 0)
+                + (stillWithPreview != null ? 1 : 0) + (stillTemplate != null ? 1 : 0) + (extraYuv != null ? 1 : 0);
+    }
+
+    static Experiment load(File file) {
+        Experiment e = new Experiment();
+        if (file == null || !file.isFile()) return e;
+        try (BufferedReader r = new BufferedReader(new FileReader(file, StandardCharsets.UTF_8))) {
+            String line;
+            int n = 0;
+            while ((line = r.readLine()) != null) {
+                n++;
+                int hash = line.indexOf('#');
+                if (hash >= 0) line = line.substring(0, hash);
+                line = line.trim();
+                if (line.isEmpty()) continue;
+                try {
+                    e.parseLine(line);
+                } catch (RuntimeException ex) {
+                    e.problems.add("line " + n + ": " + ex.getMessage());
+                }
+            }
+        } catch (IOException ex) {
+            e.problems.add(file + ": " + ex.getMessage());
+        }
+        return e;
+    }
+
+    private void parseLine(String line) {
+        int eq = line.indexOf('=');
+        if (eq < 0) throw new IllegalArgumentException("missing '='");
+        String lhs = line.substring(0, eq).trim(), rhs = line.substring(eq + 1).trim();
+        switch (lhs) {
+            case "session.type":
+                sessionType = Integer.decode(rhs);
+                return;
+            case "still.size":
+                stillSize = parseSize(rhs);
+                return;
+            case "preview.size":
+                previewSize = parseSize(rhs);
+                return;
+            case "extra.yuv":
+                extraYuv = parseSize(rhs);
+                return;
+            case "camera":
+                cameraId = rhs;
+                return;
+            case "raw":
+                raw = parseBool(rhs);
+                return;
+            case "still.maxImages":
+                stillMaxImages = Integer.decode(rhs);
+                return;
+            case "still.withPreview":
+                stillWithPreview = parseBool(rhs);
+                return;
+            case "still.template":
+                switch (rhs.toLowerCase(Locale.US)) {
+                    case "still": stillTemplate = android.hardware.camera2.CameraDevice.TEMPLATE_STILL_CAPTURE; return;
+                    case "zsl": stillTemplate = android.hardware.camera2.CameraDevice.TEMPLATE_ZERO_SHUTTER_LAG; return;
+                    case "preview": stillTemplate = android.hardware.camera2.CameraDevice.TEMPLATE_PREVIEW; return;
+                    case "manual": stillTemplate = android.hardware.camera2.CameraDevice.TEMPLATE_MANUAL; return;
+                    default: throw new IllegalArgumentException("still.template must be still, zsl, preview or manual");
+                }
+            case "still.usage":
+                stillUsage = parseUsage(rhs);
+                return;
+            case "still.format":
+                switch (rhs.toLowerCase(Locale.US)) {
+                    case "jpeg": stillFormat = ImageFormat.JPEG; return;
+                    case "yuv": stillFormat = ImageFormat.YUV_420_888; return;
+                    default: throw new IllegalArgumentException("still.format must be jpeg or yuv");
+                }
+            default:
+                break;
+        }
+        int dot = lhs.indexOf('.'), colon = lhs.lastIndexOf(':');
+        if (dot < 0 || colon < dot) throw new IllegalArgumentException("expected <target>.<key>:<type> = <value>");
+        String target = lhs.substring(0, dot), name = lhs.substring(dot + 1, colon).trim(), type = lhs.substring(colon + 1).trim();
+        Entry entry = entry(name, type, rhs, line);
+        switch (target) {
+            case "all": session.add(entry); preview.add(entry); still.add(entry); break;
+            case "session": session.add(entry); break;
+            case "preview": preview.add(entry); break;
+            case "still": still.add(entry); break;
+            default: throw new IllegalArgumentException("unknown target '" + target + "'");
+        }
+    }
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private static Entry entry(String name, String type, String v, String text) {
+        Class cls;
+        Object value;
+        switch (type) {
+            case "byte": cls = Byte.class; value = (byte) (int) Integer.decode(v); break;
+            case "bool": cls = Boolean.class; value = parseBool(v); break;
+            case "int": cls = Integer.class; value = Integer.decode(v); break;
+            case "long": cls = Long.class; value = Long.decode(v); break;
+            case "float": cls = Float.class; value = Float.parseFloat(v); break;
+            case "double": cls = Double.class; value = Double.parseDouble(v); break;
+            case "str": {
+                byte[] s = v.getBytes(StandardCharsets.UTF_8);
+                byte[] z = new byte[s.length + 1];
+                System.arraycopy(s, 0, z, 0, s.length);
+                cls = byte[].class;
+                value = z;
+                break;
+            }
+            case "byte[]": {
+                String[] p = split(v);
+                byte[] a = new byte[p.length];
+                for (int i = 0; i < p.length; i++) a[i] = (byte) (int) Integer.decode(p[i]);
+                cls = byte[].class;
+                value = a;
+                break;
+            }
+            case "int[]": {
+                String[] p = split(v);
+                int[] a = new int[p.length];
+                for (int i = 0; i < p.length; i++) a[i] = Integer.decode(p[i]);
+                cls = int[].class;
+                value = a;
+                break;
+            }
+            case "long[]": {
+                String[] p = split(v);
+                long[] a = new long[p.length];
+                for (int i = 0; i < p.length; i++) a[i] = Long.decode(p[i]);
+                cls = long[].class;
+                value = a;
+                break;
+            }
+            case "float[]": {
+                String[] p = split(v);
+                float[] a = new float[p.length];
+                for (int i = 0; i < p.length; i++) a[i] = Float.parseFloat(p[i]);
+                cls = float[].class;
+                value = a;
+                break;
+            }
+            default:
+                throw new IllegalArgumentException("unknown type '" + type + "'");
+        }
+        return new Entry(new CaptureRequest.Key<Object>(name, cls), value, text);
+    }
+
+    private static Size parseSize(String v) {
+        String[] wh = v.toLowerCase(Locale.US).split("x");
+        if (wh.length != 2) throw new IllegalArgumentException("size must be WxH");
+        return new Size(Integer.parseInt(wh[0].trim()), Integer.parseInt(wh[1].trim()));
+    }
+
+    private static long parseUsage(String v) {
+        long usage = 0;
+        for (String f : split(v)) {
+            switch (f.toLowerCase(Locale.US)) {
+                case "cpu_read_often": usage |= android.hardware.HardwareBuffer.USAGE_CPU_READ_OFTEN; break;
+                case "cpu_read_rarely": usage |= android.hardware.HardwareBuffer.USAGE_CPU_READ_RARELY; break;
+                case "video_encode": usage |= android.hardware.HardwareBuffer.USAGE_VIDEO_ENCODE; break;
+                case "gpu_sampled": usage |= android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE; break;
+                default: usage |= Long.decode(f);
+            }
+        }
+        return usage;
+    }
+
+    private static boolean parseBool(String v) {
+        switch (v.toLowerCase(Locale.US)) {
+            case "1": case "true": case "on": return true;
+            case "0": case "false": case "off": return false;
+            default: throw new IllegalArgumentException("bad bool '" + v + "'");
+        }
+    }
+
+    private static String[] split(String v) {
+        String[] p = v.split(",");
+        for (int i = 0; i < p.length; i++) p[i] = p[i].trim();
+        return p;
+    }
+
+    /** Applies entries; a key the framework rejects is reported instead of aborting the request. */
+    static void apply(CaptureRequest.Builder b, List<Entry> entries, List<String> errors) {
+        for (Entry e : entries) {
+            try {
+                b.set(e.key, e.value);
+            } catch (RuntimeException ex) {
+                errors.add(e.text + " -> " + ex.getClass().getSimpleName() + ": " + ex.getMessage());
+            }
+        }
+    }
+}
