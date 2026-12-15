@@ -30,6 +30,11 @@ Items marked (+) were added by the completeness check against Pixel Camera, Xiao
 - **MIVI SDK (1.14) is closed by session keys:** `clientName` is only read with `cameraxConnection`=1 and no `operation` key, and even then no SDK graph runs (E19a-g). Only the root miviinfo overlay (M8) is left.
 - **E13 (camera 4 non-MFNR hang) still fails** in all three variants: 1.7 stays blocked.
 
+**Follow-up (2026-12-15, DR "Photo mode DNG", "E33", "E25").**
+- **Photo saves DNG on camera 4** whenever the main sensor is the active camera (1× and up); at 0.6× it saves JPEG only and says so.
+- **E33: no ultrawide DNG next to MFNR.** A physical camera 0 RAW works at 1×, but at 0.6× a camera 2 RAW in any form (same request, ZSL off, separate request) costs the MFNR JPEG. Physical YUV streams crash the HAL. For 3.8 this means a camera 4 RAW ring covers the main sensor only; the ultrawide needs its own session.
+- **E25 started:** a RAW stream in the 108MP session crashes the HAL. The 108MP colour error is not the missing colour part of the 12MP lens-shading table (opposite sign), and a busy-scene 108MP/12MP pair cannot separate shading from the two paths' tone differences. 3.11 needs a real flat field (diffuser or evenly lit white wall) at two illuminants.
+
 ---
 
 ## a. Vision

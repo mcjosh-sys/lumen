@@ -225,3 +225,57 @@ Logs: CHI-filtered logcat per run; `chisum.sh` summaries. Verdicts:
   default mode: chown it to the data dir's owner, mode 660 (run.sh does this).
 - With CHI logging on, a run produces ~130 MiB of log; `logcat -d` afterwards takes minutes.
   run.sh streams `logcat -v time` to /data/local/tmp during the run instead.
+
+## Photo mode DNG on camera 4 (2026-12-15)
+- Photo offers RAW on the logical camera now (E24). Camera 4 reports
+  `LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID` in every preview and still result: `0` from 1×, `2` at 0.6×.
+- Lumen matches the logical camera's sensor geometry to a physical camera (`Lens.rawSourceId`: camera 0
+  for cameras 4, 5 and 6). Every Photo shot with RAW on targets the RAW stream (harmless at 0.6×,
+  E24); the still's own result decides: the DNG is written only if its active physical camera is that
+  sensor. A preview-based decision went stale right after a zoom change. At 0.6× the shot is JPEG only
+  and a toast says why (once per camera open).
+- A failed shot's RAW frame is released (by the capture-start timestamp), and any older unpaired
+  frame is dropped when a new one arrives: the RAW reader has only two buffers.
+- Checked on the device: 1× JPEG + DNG (4000x3000 GBRG, ColorMatrix1/2, ForwardMatrix, AsShotNeutral,
+  OpcodeList2 GainMap 17x13, NoiseProfile); 0.6× JPEG only ("no DNG: camera 2 active at 0.6×", MFNR
+  JPEG unaffected by the RAW target); 1× chip then an immediate shot: JPEG + DNG.
+- Camera 4's static sensor metadata is camera 0's (same matrices, CFA, black/white level), so the
+  logical characteristics are right for the DNG.
+
+## E33: physical camera streams on camera 4 (2026-12-15, harness `phys.<id>.raw|yuv`)
+Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.android.control.zoomRatio`.
+
+| Exp | Streams (besides preview + JPEG) | Result |
+|---|---|---|
+| E33a | 0.6×, camera 2 RAW | Camera 2 RAW 3280x2464 + physical result (focal 1.66 mm, shading map) arrive; **the MFNR JPEG fails** (`MultiCameraReprocessRealtime` input dependencies errored, `JPEG_0` ERROR_BUFFER) |
+| E33b | 1×, camera 0 RAW | Works: JPEG (MFNR) + camera 0 RAW + physical result. Same as the logical RAW stream |
+| E33c | 0.6×, camera 2 + camera 0 RAW | Capture failed (reason 0) after the camera 2 frame |
+| E33d | 0.6×, camera 2 YUV 1600x1200 | **Camera HAL crash** (SIGABRT in `CamX::ImageBuffer::Import`, thread Preview_4); provider restarts |
+| E33e | 0.6×, logical RAW + camera 2 RAW | Both DNGs, no JPEG (as E33a) |
+| E33f | E33a with ZSL off | Physical timestamps now match; JPEG still fails |
+| E33g/h | Camera 2 RAW in a second request after the still (ZSL on/off) | Both the still and the RAW request fail |
+
+- With ZSL the physical result's SENSOR_TIMESTAMP is ~0.65 s after the RAW image's timestamp (the
+  image is a ZSL frame); the logical RAW stream's result and image timestamps match.
+- Verdict: at 0.6× a matching DNG and the MFNR JPEG cannot come from one camera 4 session. Options left:
+  open camera 2 directly when RAW is on at 0.6× (loses HAL MFNR), or Lumen's own merge from camera 2.
+- Physical YUV streams crash the HAL: never configure them on this phone.
+
+## E25: 108MP colour shading, first measurements (2026-12-15)
+- **A RAW stream in the 108MP session (op 0x80F3) crashes the camera HAL** (SIGSEGV in
+  `CamX::Session::CanSystemEventBeForwarded` from `IPENode::ProcessingNodeFinalizeInputRequirement`
+  while configuring). The app never adds RAW in 108MP; experiments now get RAW only with `raw = on`.
+- 108MP picks ISO 801 + post-RAW boost 3.78 where the 12MP path picks ISO 2009 + boost 1.22 (same
+  scene, 1/16 s): the full-resolution mode caps analog gain lower.
+- 108MP vs 12MP of the same static scene (`tools/calib/shadingpair.py`, 96x72 cells, sRGB-linearised,
+  centre-normalised; 12MP vs 12MP noise floor ±1.5%): radial medians R/G +4% at mid-radius and +7–9%
+  in the outer ring, B/G +1–2%, G −12% at the corners. The 2D map is not radial: B/G −10…−24% on the
+  dark right side, G ±10% following scene brightness. The two paths differ in tone/colour processing
+  as well as shading, so a busy scene cannot separate the two.
+- The 12MP DNG's GainMap (the HAL's own LSC, `tools/calib/gainmap.py`): G gain 3.0 at the corners,
+  colour part only R/G +3.9%, B/G −3%. A 108MP path that dropped just the colour part would make the
+  corners less red, not more: the 108MP error is its own (full-resolution readout), not a missing table.
+- A painted wall in an older 108MP shot is no flat field either (R/G 0.84 at the top to 1.53 at the
+  bottom: warm bounce light from the floor and door).
+- Next: a real flat field — 108MP + 12MP through a diffuser (white paper over the lens) or of an evenly
+  lit white wall, at two illuminants — then a gain grid applied in the 108MP YUV path.
