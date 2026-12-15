@@ -299,7 +299,8 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
 - Real scene (earlier busy pair, same room light): R/G at the edges +3…+9% → ~0%. B/G overshoots on the
   dark brown door (the two paths render dark saturated colours differently), and full flat-field
   brightness leaves the edges 8–24% brighter than the 12MP shot. Hence: colour at full strength,
-  brightness at half strength (log) with a 2× cap.
+  brightness at half strength (log) with a 2× cap. (Revised after the daylight check below:
+  brightness 0.3, and the whole fix scaled by the light.)
 - The paths' absolute white balance differs per shot (centre R/G 1.00 / B/G 0.95 on the flat field,
   0.94 / 1.02 on the busy scene), so the table keeps each shot's own balance at the centre.
 - App: `HiresShading` (pure Java, in place on the NV21 before the JPEG encode, recipe flag
@@ -307,6 +308,60 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
   of bytes; unity table: byte-identical; clipped highlights keep their chroma (0.59 → 0.59).
   On the phone: 893 ms per 108MP shot; an A/B pair agrees with the prediction only unflipped
   (correlation 0.78–0.86; mirrored 0.01–0.70).
-- Still open: daylight (the table is one illuminant; interpolate by the still's white balance once a
-  daylight flat field exists) and a flat field at ±1 EV to test whether the brightness gap depends
-  on level.
+- Still open at this point: daylight and ±1 EV (next section).
+
+### E25 daylight flat field: the fix only belongs in dim, warm light (2026-12-15, harness T7/T8)
+- Same paper setup by a window in daylight (DNG AsShotNeutral 0.60/1/0.68; 108MP 1/50 s ISO ~95:
+  EV 7.3 at ISO 100). Shots (DCIM/Lumen), in order: 12MP `LUMEN_20261215_152104_343.jpg` (+ DNG),
+  108MP `_152131_279.jpg` and `_152226_984.jpg`, 12MP `_152301_565.jpg` (+ DNG); −1 EV: 12MP
+  `_152328_096.jpg`, 108MP `_152354_854.jpg`; +1 EV: 12MP `_152428_411.jpg`, 108MP `_152456_801.jpg`.
+- The daylight on the paper changed between the two 108MP shots (both 12MP/12MP and 108MP/108MP show
+  the same +15% / +10% brightness tilt and −8% B/G tilt), so each 108MP shot is compared with the
+  12MP shot nearest in time.
+- 108MP over 12MP, time-paired, RMS over 48x36 cells: R/G 1.5–1.7%, B/G 1.7–2.0%, G 3.0–4.4%; at +1 EV
+  1.0 / 1.8 / 1.8%. At −1 EV 3.9 / 3.5 / 2.9%, but that map follows the 12MP/12MP drift of the same
+  minutes (correlation 0.8 / 0.7): light drift again. No positional pattern (R² of a plane + radial
+  fit ≤ 0.16 for colour): in daylight the 108MP path matches the 12MP path, within the same-path
+  noise (room light: 1.6 / 2.1% for 12MP vs 12MP, 2.2 / 2.7% for 108MP vs 108MP). Room light was
+  R/G 6.4%, B/G 8.1%, G 11.4%, and the two maps are uncorrelated (R/G 0.21, B/G −0.02).
+- The shipped room-light table applied to the daylight shots: R/G 6.2–6.4%, B/G 8.3–10.3%, G 9.9–11.3%,
+  much worse than no fix.
+- Room-light colour error is positional: position explains about 80% of the R/G and B/G maps and
+  level about 30%, and level adds nothing to position. A grid fitted on one room 108MP shot
+  predicts the other with R² 0.73 / 0.87, and a level curve only manages 0.06 / 0.29.
+- Room-light brightness cannot be separated on the flat field, because the light falls off towards
+  the same edges as the vignetting. Position fits the G map with R² 0.93 and level with 0.89; the
+  equal-level inner/outer split only overlaps in the top-left and flips sign between the shots.
+  The busy room-light pair (108MP `_140150_843` vs 12MP `_140238_584`, `_140016_403`; the 12MP/12MP
+  control is flat) settles it. Regressing ln G on a level cubic plus the flat-field pattern gives
+  the pattern a coefficient of 0.22–0.35, and the same for R/G 0.78 and B/G 1.02. So about a
+  quarter to a third of the flat-field brightness gap is vignetting on a real scene; the rest is
+  the two paths' tone curves meeting the flat field's light falloff.
+- Room light was very dim: 12MP ISO ~5600 at 1/17 s, 108MP ISO ~6100 (800 plus boost) at 1/14 s,
+  EV −0.5 with the paper over the lens. Real scenes in that room read about EV 0.75.
+- Fix (`HiresShading`, 2026-12-15): gamma-domain gains (kR/kG)^(w/2.2) and (kB/kG)^(w/2.2) for
+  colour and min(kG, 2)^(0.3·w/2.2) for brightness. The shot's weight is w = ramp(ln(gainR/gainB):
+  0.13 → −0.33) × ramp(EV100: 7.3 → −0.5), each linear and clamped. Inputs come from the still's
+  COLOR_CORRECTION_GAINS and exposure × ISO × boost at f/1.75. The fix is skipped below w = 0.02.
+  Two lights cannot say whether colour temperature or light level drives the error. The product
+  is deliberately conservative: it falls as (1−s)² along the line between the two lights, so a
+  fix where none is needed (the daylight case) is avoided before a partial fix is.
+- Checks:
+  - Cross-validated in room light (w = 1, table from one 108MP shot, applied to the other): R/G
+    6.1–6.8% → 2.6–2.7%, B/G 7.8–8.5% → 3.2–3.7%, G 11.2–11.6% → 8.4–9.0%. The flat-field G is
+    meant to stay: most of it is not vignetting.
+  - Busy room-light scene (w = 0.84, what the app computes for it): the flat-field pattern
+    coefficient drops from 0.78 to −0.03 (R/G), 1.02 to 0.21 (B/G) and 0.35 to 0.10 (G).
+  - Daylight gets w = 0, so the image is untouched.
+  - JVM vs `applyfix.py` (WEIGHT env): ±1 on ≤0.04% of bytes at w = 1 and 0.37; w = 0 is
+    byte-identical; infinite or missing inputs give w = 0.
+  - `applyfix.py`'s JPEG round trip alone adds about 0.5–1% to these RMS figures (it decodes at
+    1/4 scale and clamps per pixel), so the after-fix numbers are slightly pessimistic.
+- On the phone (T8, indoor room by a window): the 108MP still reports gains R 1.565 / B 1.992. A 12MP
+  DNG of the same room 30 s later has 1/AsShotNeutral R 1.578 / B 1.914, so the white-balance
+  ramp's DNG-derived ends hold for the 108MP still to within about 10% of the ramp (the 108MP
+  centre also renders about 5% warmer on the flat field). EV 3.0 gives w = 0.44, and the colour-only
+  build took 555 ms. The capture result arrives before the 108MP image (about 1.1–1.5 s vs
+  1.3–1.8 s). Exposure compensation shifts EV100 and so the weight, by about 0.13 per EV.
+- Open: a flat field in in-between light (indoors by day, EV ~3, mildly warm) would show whether the
+  ramps are right there, and whether colour temperature or light level is the axis.
