@@ -22,6 +22,14 @@ Items marked (+) were added by the completeness check against Pixel Camera, Xiao
 - Two exposure gaps appeared. ISO priority cannot go past about 83 ms, because the slowest AE FPS range is 12 fps. Shutter priority stops at ISO 2000. Both are covered by the new item 1.25.
 - Leaving the app after a 108MP session stalls onPause for about 0.6 s. That is now part of 1.9.
 
+**Tier A results (2026-12-15; details in DR, "Tier A experiments").**
+- **E24 passes:** camera 4 keeps HAL MFNR with a RAW stream attached, so 3.8 path A is open and Photo can save DNG. The RAW is always the main sensor, though (at 0.6× the JPEG is ultrawide and the DNG main): offer DNG only while camera 0 is active, or add a physical camera 2 RAW stream (E33).
+- **HAL HDR (1.6) is closed for now:** E10, E10c and E11 fail (scene HDR maps to tag 100/109, which has no descriptor or no JPEG/YUV mapping). E10b reaches the sensor's staggered MFHDR (`MFHDRFusion`, Long/Short IFE outputs) but the still stays single-frame. Lumen's own bracket merge (4.1) is the HDR path; E10b's MFHDR preview is a lead for 5.4 video HDR.
+- **Night + RAW (2.6) is impossible in one session:** any RAW stream drops the night graph (`UsecaseVideoWithRawCapture`). The Cb/Cr swap belongs to the night graph only.
+- **108MP:** no HAL key fixes the colour shading (E18a-c) and `inputNum` does not add frames (E17). Lumen's flat-field correction (3.11, E25) is required.
+- **MIVI SDK (1.14) is closed by session keys:** `clientName` is only read with `cameraxConnection`=1 and no `operation` key, and even then no SDK graph runs (E19a-g). Only the root miviinfo overlay (M8) is left.
+- **E13 (camera 4 non-MFNR hang) still fails** in all three variants: 1.7 stays blocked.
+
 ---
 
 ## a. Vision

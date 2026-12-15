@@ -14,7 +14,9 @@ Confirmed by experiments with Lumen's experiment harness (`files/experiment.txt`
 - **HAL-side YUV colour bugs** (Lumen must correct them):
   - Night (op 0x800A, `supernight.enabled`=1) YUV output has **Cb/Cr swapped** (the HAL writes NV21
     into a buffer the framework exposes as Cb-first). Brown/beige turn navy/cyan; swapping the two
-    chroma planes restores correct colour (verified against a JPEG of the same scene).
+    chroma planes restores correct colour (verified against a JPEG of the same scene). The swap is a
+    property of the night graph: when the HAL falls back to another usecase (e.g. a RAW stream is
+    added, E15) the chroma is normal.
   - Op 0x800A with `mivi.supernight.mode`=10 and `supernight.enabled`=0 gives a uniform magenta
     image (both chroma channels high). Do not use that combination.
   - True 108MP (sensor mode 0) has a **purple vignette**, strongest in the corners: colour lens
@@ -146,3 +148,80 @@ All accepted with `xiaomi.app.module` as session param + on every request; modul
   (white 1023, black 64), CFA GRBG, ISO/exposure, ColorMatrix1/2 + ForwardMatrix, AsShotNeutral,
   NoiseProfile and a lens-shading GainMap in OpcodeList2. Software tag carries the spoofed MIUI
   fingerprint (V816.0.22.0.UKDMIXM).
+
+### Phase 1 quick wins in the app (2026-12-15)
+- Pro metering (roadmap 1.25): with one value on auto, Lumen meters the full-auto preview (ISO ×
+  boost × exposure) and computes the other value. ISO 100 indoors → 0.97 s (mean luma 129 against
+  121 for Night on the same scene; the HAL's ISO priority stopped at ~83 ms). Shutter 1/250 → ISO
+  6400 (analog 2000 + boost), status "ISO 6400 A · 1/250 -1.9 EV" (the scene needed ~ISO 24000).
+- Shutter: Photo on camera 4 shoots without an AF/AE lock sequence when 3A has settled; three
+  presses ~1 s apart give three photos 1.1 s apart (a press between a shot's image and its result is
+  queued, not dropped).
+- AE/AF lock (long-press) engages from results sent after the press: "AE/AF lock after 552 ms
+  (settled, 11 fresh frames)". EV drag: ±4 EV on camera 4, clamped during the drag. Tapping the
+  focus ring returns to full auto.
+- Lumen-encoded JPEGs (Night, 108MP) carry full EXIF. The framework ExifInterface silently drops
+  "a/b" strings for FNumber and ExposureTime: write them as decimals.
+- Leaving the app right after a 108MP session no longer logs "Activity pause timeout" (the close runs
+  on the camera thread; the next controller waits for it).
+
+## Tier A experiments (2026-12-15, harness v1, roadmap E10–E24)
+Logs: CHI-filtered logcat per run; `chisum.sh` summaries. Verdicts:
+
+| Exp | What | Verdict |
+|---|---|---|
+| E24 | Camera 4 Photo (MFNR) + RAW stream, zoom 1.0 / 0.6 / 5.0 | **PASS** with a catch (below) |
+| E10 | Camera 0, op 0x8001 + `sessionparams.operation`=0x8001, `hdr.enabled`=1 | FAIL: Config OpMode stays 0, every HDR graph skipped, single frame |
+| E10b | E10 + session `EnableMFHDR`=1 | **Partial**: Config OpMode becomes 0x8001 and the sensor runs staggered MFHDR (below), but the still is still single-frame `RTBayer2YUVJPEG` |
+| E10c | E10 with `EnableSHDR`=1 instead of the op key | FAIL: same as E10 |
+| E11 | Camera 0, scene mode HDR (`control.mode`=2, `sceneMode`=18) | FAIL: request becomes vendor tag 100 (HDR) → `no descriptor found` → -38, camera error 4 |
+| E11 sat | Same on camera 4 (MFNR on) | FAIL: tag 102 becomes **109** ("RAW HDR processing 1") in `MCXSuperFG`, but the JPEG buffer is returned as an error ("unmaped stream ... fmt=0x21"); no image |
+| E15 | Night + RAW stream, `RawCbSourceType` 0–3 | FAIL: any RAW stream makes the usecase selector fall back to `UsecaseVideoWithRawCapture`: single frame, no night graph |
+| E17 | 108MP with `multiframe.inputNum`=4 | FAIL: echoed back, still single-frame `RTBayer2YUV` (1.1 s) |
+| E17b | 108MP with `QCFASnapshot`=1 | No effect (same graph, timing and shading) |
+| E18a/b/c | 108MP with `shading.mode`=HQ / QTI `enableShadingCorrection`=1 / `DisableOfflineLSC`=0 | No effect on the corner colour shading (edge chroma 5.9 base → 8.5 / 6.1 / 6.1) |
+| E19a/b/d | MIVI SDK route: `operation` 0xff0a / 0xff0c + `clientName`=com.snapchat.android, as session key or session type | FAIL: HAL logs an empty `apk clientName`, `sdkinfo size: 0`, plain single frame |
+| E19c | `cameraxConnection`=1 + `clientName` | Partial: the HAL now reads the client name ("apk clientName: com.snapchat.android") but still single frame |
+| E13a/b/c | Camera 4 with MFNR 0: fusion/parallel off; `EnableMCXMasterCb`; preview template | FAIL: same `ZSLSnapshotYUVHAL:YUV_Out2 No TBM` hang in all three |
+| E11c/d | E10b (MFHDR config) + scene mode HDR, with and without `hdr.enabled` | FAIL: tag 100 matches no sub-graph even with Config OpMode 0x8001 → -38 |
+| E11e | Camera 4 scene HDR with a YUV still | FAIL: tag 109 → `no descriptor found` → -38 |
+| E11f | Same with YUV + RAW | Inconclusive: session configured, no result or error within 8 s |
+| E19f/g | All three SDK keys (`cameraxConnection`, `operation` 0xff0a, `clientName`), session type 0 / 0xff0a | FAIL: with `operation` set the client name is empty again; single frame |
+
+### E24: RAW next to HAL MFNR on camera 4 — works
+- One camera 4 session (op 0x8001, module 163) with JPEG + RAW_SENSOR streams: MFNR still runs
+  (vendor tag 102, `MCXSuperFG`, 8 frames), shot ~1.2–1.4 s, JPEG + DNG saved per press.
+- **The RAW stream always comes from the main sensor.** At 0.6× the JPEG is the ultrawide
+  (EXIF 1.66 mm, 16 mm eq) but the DNG is the main camera (5.96 mm, its own ISO/exposure).
+  Photo can offer DNG only when the active physical camera is 0 (zoom ≥ the switch-over); at 0.6×
+  skip the DNG or add a physical camera 2 RAW stream (E33).
+- The DNG is a single frame (not the MFNR merge): a clean base for Lumen's own RAW merge (3.8 path A).
+
+### E10b: staggered sensor HDR (MFHDR) is reachable
+- `sessionparams.operation`=0x8001 + session `EnableMFHDR`=1 on camera 0 (op 0x8001, module 163):
+  BLM logs `MFHDR 1`; pipelines `MFHDRRealTimeFeatureZSLPreviewRaw` (IFE Long + Short outputs,
+  `MFHDR_ZSL_In_Long_Raw` / `_Short_Raw`) and `MFHDRThreeFrameSnapshotFusion`; "HW HDR Fusion
+  Selected" (feature `MFHDRFusion`).
+- The selector then runs with Config OpMode 32769, so the HDR graphs (`HDRRTMFSR*`, `RT2MFHDR*FusionFG`)
+  pass the op-mode filter, but the still (vendor tag 0) still lands in `RTBayer2YUVJPEG`.
+  E11c/d added scene mode HDR (tag 100): the HDR descriptors pass the op-mode check, but none of
+  their sub-graphs maps tag 100, so the request fails (-38). No HAL HDR still path found.
+
+### E15: the Night chroma swap belongs to the night graph
+- With a RAW stream the night graph is bypassed and the YUV has **normal** chroma; the recipe's
+  `swapChroma` then turns brown blue. Swap only when the night graph actually ran (result
+  `supernight.enabled`=1 and the capture took > 1 s / tag 1), never just because of op 0x800A.
+
+### E19: MIVI SDK allowlist
+- `/vendor/etc/camera/xiaomi/miviinfo.json`: AppList com.xiaomi.camera.sample, com.xiaomi.camera.mivi,
+  com.snapchat.android; modes Normal (HDR, MFNR, BEAUTY, DEPURPLE on Rear/UltraWide), SuperNight,
+  AntiShake, VideoHdr, VideoSuperNight, Bokeh, VideoNormal.
+- The `clientName` session key is only read when `cameraxConnection`=1 and `operation` is unset
+  (E19c); with all three keys (E19f/g) it is empty again. No combination ran an SDK graph.
+  What is left: the root miviinfo overlay (roadmap M8).
+
+### Harness notes
+- A root-copied `experiment.txt` is unreadable to the app (EACCES) and the app silently shoots its
+  default mode: chown it to the data dir's owner, mode 660 (run.sh does this).
+- With CHI logging on, a run produces ~130 MiB of log; `logcat -d` afterwards takes minutes.
+  run.sh streams `logcat -v time` to /data/local/tmp during the run instead.
