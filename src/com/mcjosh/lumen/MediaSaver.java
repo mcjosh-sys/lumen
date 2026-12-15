@@ -58,10 +58,18 @@ final class MediaSaver {
         });
     }
 
-    /** Encodes an NV21 frame (e.g. a full-resolution YUV still) and saves it with full EXIF. */
-    void saveYuvAsJpeg(byte[] nv21, int width, int height, ShotInfo shot, int token) {
+    /**
+     * Encodes an NV21 frame (e.g. a full-resolution YUV still) and saves it with full EXIF;
+     * {@code fixShading} first applies the 108MP shading fix (HiresShading) in place.
+     */
+    void saveYuvAsJpeg(byte[] nv21, int width, int height, ShotInfo shot, int token, boolean fixShading) {
         io.execute(() -> {
             try {
+                if (fixShading) {
+                    long t0 = android.os.SystemClock.elapsedRealtime();
+                    HiresShading.apply(nv21, width, height);
+                    Log.i(CameraController.TAG, "108MP shading fix: " + (android.os.SystemClock.elapsedRealtime() - t0) + " ms");
+                }
                 java.io.ByteArrayOutputStream jpeg = new java.io.ByteArrayOutputStream(width * height / 4);
                 new android.graphics.YuvImage(nv21, android.graphics.ImageFormat.NV21, width, height, null)
                         .compressToJpeg(new android.graphics.Rect(0, 0, width, height), 95, jpeg);

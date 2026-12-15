@@ -31,6 +31,8 @@ import java.util.Locale;
  * preview.size = 1440x1080                   preview stream size override
  * extra.yuv    = 1600x1200                   extra YUV stream in the session, fed by the preview
  * still.swapChroma = on                      the HAL's YUV still has Cb/Cr swapped (vili night mode)
+ * still.lumenShading = on                    Lumen's 108MP shading fix on a 12000x9000 YUV still
+ *                                             (HiresShading; the 108MP recipe turns it on)
  * base         = photo | night | pro | hires  start from that mode's built-in recipe; the file's
  *                                             lines are added after it (later lines win)
  * camera       = 0                           open this camera id (overrides the lens chips)
@@ -97,13 +99,14 @@ final class Experiment {
     Integer stillTemplate;
     Size extraYuv;
     boolean swapChroma;
+    boolean lumenShading;
     boolean physSeparate;
 
     boolean isEmpty() {
         return session.isEmpty() && preview.isEmpty() && still.isEmpty() && sessionType == null
                 && stillSize == null && stillFormat == null && stillUsage == null && stillMaxImages == null
                 && previewSize == null && cameraId == null && base == null && raw == null
-                && stillWithPreview == null && stillTemplate == null && extraYuv == null && !swapChroma
+                && stillWithPreview == null && stillTemplate == null && extraYuv == null && !swapChroma && !lumenShading
                 && phys.isEmpty() && !physSeparate;
     }
 
@@ -113,7 +116,7 @@ final class Experiment {
                 + (stillUsage != null ? 1 : 0) + (stillMaxImages != null ? 1 : 0) + (previewSize != null ? 1 : 0)
                 + (cameraId != null ? 1 : 0) + (base != null ? 1 : 0) + (raw != null ? 1 : 0)
                 + (stillWithPreview != null ? 1 : 0) + (stillTemplate != null ? 1 : 0) + (extraYuv != null ? 1 : 0)
-                + (swapChroma ? 1 : 0) + phys.size() + (physSeparate ? 1 : 0);
+                + (swapChroma ? 1 : 0) + (lumenShading ? 1 : 0) + phys.size() + (physSeparate ? 1 : 0);
     }
 
     static Experiment load(File file) {
@@ -215,6 +218,9 @@ final class Experiment {
                 return;
             case "extra.yuv":
                 extraYuv = parseSize(rhs);
+                return;
+            case "still.lumenShading":
+                lumenShading = parseBool(rhs);
                 return;
             case "still.swapChroma":
                 swapChroma = parseBool(rhs);

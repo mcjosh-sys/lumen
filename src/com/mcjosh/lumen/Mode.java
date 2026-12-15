@@ -113,6 +113,7 @@ enum Mode {
             + "still.size = 12000x9000\n"
             + "still.maxImages = 1\n"
             + "still.usage = cpu_read_often,0x100000\n"
+            + "still.lumenShading = on\n"
             + "still.xiaomi.remosaic.enabled:byte = 1\n"
             + "still.xiaomi.multiframe.inputNum:int = 1\n"
             + "still.xiaomi.hdr.enabled:byte = 0\n"

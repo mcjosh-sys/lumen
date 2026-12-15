@@ -1182,7 +1182,11 @@ final class CameraController {
             if (img.getFormat() == ImageFormat.YUV_420_888) {
                 // Lumen encodes these itself: the shutter stays busy until the encode is done, so at
                 // most one large frame is in memory.
-                saver.saveYuvAsJpeg(toNv21(img, exp.swapChroma), img.getWidth(), img.getHeight(), shot, token);
+                int w = img.getWidth(), h = img.getHeight();
+                // The 108MP remosaic still needs Lumen's colour shading fix (HiresShading).
+                boolean fixShading = exp.lumenShading && HiresShading.calibratedFor(w, h);
+                if (exp.lumenShading && !fixShading) Log.w(TAG, "no shading table for a " + w + "x" + h + " still");
+                saver.saveYuvAsJpeg(toNv21(img, exp.swapChroma), w, h, shot, token, fixShading);
                 return;
             }
             ByteBuffer buf = img.getPlanes()[0].getBuffer();

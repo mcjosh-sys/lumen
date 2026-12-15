@@ -9,3 +9,4 @@ tools/stubs/
 signing/
 # Third-party APKs kept for reference only (not redistributable)
 reference/
+__pycache__/
