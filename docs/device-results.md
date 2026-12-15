@@ -279,3 +279,34 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
   bottom: warm bounce light from the floor and door).
 - Next: a real flat field — 108MP + 12MP through a diffuser (white paper over the lens) or of an evenly
   lit white wall, at two illuminants — then a gain grid applied in the 108MP YUV path.
+
+### E25 flat field and the fix (2026-12-15, harness T5/T6)
+- Flat field: white paper over the lens, room light (DNG AsShotNeutral 0.69/1/0.49, 12MP ISO 2000
+  1/16 s; 108MP ISO 800 1/14 s + boost). Shots (DCIM/Lumen): 12MP `LUMEN_20261215_142918_635.jpg`
+  and `_143046_053.jpg` (+ DNGs), 108MP `_142945_605.jpg` and `_143014_325.jpg`.
+- Repeatability: 12MP vs 12MP and 108MP vs 108MP agree within ±1.5–2% (radial medians).
+- 108MP over 12MP (`tools/calib/flatmap.py`, float cell means, centre fifth = 1): R/G +10…+18% along
+  the bottom edge and top-left corner, −3% top-right; B/G −14…−20% down the right side, +8% top-left;
+  green 0.1–0.7 EV darker than the 12MP path (−0.73 EV bottom-right, −0.11 EV top-left): a smooth,
+  lopsided field, not radial and not blocky.
+- Grid size: bilinear grids from 9x7 up fit below the noise; cross-validation (fit on one 108MP shot,
+  test on the other) is flat from 9x7 to 17x13. Table: 17x13, nodes on the image edges.
+- Gamma model: applying k^(1/2.2) to R'G'B' matches the measured sRGB-linear field as well as an exact
+  sRGB LUT (brightness slightly better: right edge +0.7% vs +2.2%). A refinement pass on shot A does
+  not improve shot B: what is left is shot-to-shot variation.
+- Cross-validated result (table from shot A, applied to shot B, 48x36 cells, RMS): R/G 6.3% → 2.2%,
+  B/G 8.8% → 3.1%, G 10.9% → 1.4%.
+- Real scene (earlier busy pair, same room light): R/G at the edges +3…+9% → ~0%. B/G overshoots on the
+  dark brown door (the two paths render dark saturated colours differently), and full flat-field
+  brightness leaves the edges 8–24% brighter than the 12MP shot. Hence: colour at full strength,
+  brightness at half strength (log) with a 2× cap.
+- The paths' absolute white balance differs per shot (centre R/G 1.00 / B/G 0.95 on the flat field,
+  0.94 / 1.02 on the busy scene), so the table keeps each shot's own balance at the centre.
+- App: `HiresShading` (pure Java, in place on the NV21 before the JPEG encode, recipe flag
+  `still.lumenShading`, 12000x9000 only). JVM vs the Python reference (`applyfix.py`): ±1 on 0.02–0.03%
+  of bytes; unity table: byte-identical; clipped highlights keep their chroma (0.59 → 0.59).
+  On the phone: 893 ms per 108MP shot; an A/B pair agrees with the prediction only unflipped
+  (correlation 0.78–0.86; mirrored 0.01–0.70).
+- Still open: daylight (the table is one illuminant; interpolate by the still's white balance once a
+  daylight flat field exists) and a flat field at ±1 EV to test whether the brightness gap depends
+  on level.
