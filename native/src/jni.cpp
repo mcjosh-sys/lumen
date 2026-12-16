@@ -1,5 +1,7 @@
 // JNI glue for com.mcjosh.lumen.NativeCore.
+#include <errno.h>
 #include <jni.h>
+#include <stdio.h>
 
 #include "lumen_core.h"
 
@@ -21,4 +23,48 @@ Java_com_mcjosh_lumen_NativeCore_probe(JNIEnv* env, jclass) {
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_mcjosh_lumen_NativeCore_bench(JNIEnv* env, jclass, jint w, jint h, jint iters) {
     return take(env, lumen_bin_bench(w, h, iters));
+}
+
+// Frame pool (E23, roadmap 3.6). Handles are lumen_pool pointers; poolCreate returns 0 on failure
+// and poolDesc(0) then gives the reason (per thread).
+namespace {
+thread_local char pool_err[160];
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_mcjosh_lumen_NativeCore_poolCreate(JNIEnv*, jclass, jint count, jint bytes) {
+    if (bytes <= 0) return 0;
+    return reinterpret_cast<jlong>(lumen_pool_create(count, static_cast<size_t>(bytes), pool_err, sizeof pool_err));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_mcjosh_lumen_NativeCore_poolDesc(JNIEnv* env, jclass, jlong pool) {
+    const lumen_pool* p = reinterpret_cast<const lumen_pool*>(pool);
+    if (!p) return env->NewStringUTF(pool_err[0] ? pool_err : "no pool");
+    char d[160];
+    snprintf(d, sizeof d, "%d x %.1f MB AHardwareBuffers (BLOB, CPU%s)", lumen_pool_count(p),
+             lumen_pool_bytes(p) / 1e6, lumen_pool_gpu(p) ? " + GPU data" : " only");
+    return env->NewStringUTF(d);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_mcjosh_lumen_NativeCore_poolCopy(JNIEnv* env, jclass, jlong pool, jint index, jobject src, jint bytes) {
+    void* a = src ? env->GetDirectBufferAddress(src) : nullptr;
+    if (!a || bytes < 0 || env->GetDirectBufferCapacity(src) < bytes) return -EINVAL;
+    return lumen_pool_copy_in(reinterpret_cast<lumen_pool*>(pool), index, a, static_cast<size_t>(bytes));
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_mcjosh_lumen_NativeCore_poolWrite(JNIEnv* env, jclass, jlong pool, jint index, jstring path, jint bytes) {
+    if (!path || bytes < 0) return -EINVAL;
+    const char* p = env->GetStringUTFChars(path, nullptr);
+    if (!p) return -ENOMEM;
+    int rc = lumen_pool_write(reinterpret_cast<lumen_pool*>(pool), index, p, static_cast<size_t>(bytes));
+    env->ReleaseStringUTFChars(path, p);
+    return rc;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_mcjosh_lumen_NativeCore_poolFree(JNIEnv*, jclass, jlong pool) {
+    lumen_pool_free(reinterpret_cast<lumen_pool*>(pool));
 }

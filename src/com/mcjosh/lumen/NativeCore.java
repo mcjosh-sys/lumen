@@ -30,6 +30,23 @@ final class NativeCore {
     /** 2x2 binning benchmark on a synthetic w x h frame: CPU (scalar, NEON) against GPU. */
     static native String bench(int w, int h, int iters);
 
+    /**
+     * A pool of {@code count} AHardwareBuffers of {@code bytes} each for frames copied out of the
+     * camera (E23, roadmap 3.6). Returns a handle, or 0 with the reason in {@code poolDesc(0)}.
+     */
+    static native long poolCreate(int count, int bytes);
+
+    /** What the pool holds, or (for 0) why the last poolCreate on this thread failed. */
+    static native String poolDesc(long pool);
+
+    /** Copies the first {@code bytes} of a direct buffer into pool buffer {@code index}: 0 or a negative errno. */
+    static native int poolCopy(long pool, int index, java.nio.ByteBuffer src, int bytes);
+
+    /** Writes the first {@code bytes} of pool buffer {@code index} to a new file and fsyncs it: 0 or a negative errno. */
+    static native int poolWrite(long pool, int index, String path, int bytes);
+
+    static native void poolFree(long pool);
+
     /** Both reports, or why the library is missing. */
     static String report(int w, int h, int iters) {
         if (!AVAILABLE) return "liblumen.so not loaded";

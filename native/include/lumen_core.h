@@ -2,6 +2,7 @@
 // Plain C API so the same code serves the app (through JNI, liblumen.so) and lumen-cli.
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -29,6 +30,22 @@ LUMEN_API char* lumen_cl_probe(void);
 // with an exact comparison of every result against the scalar reference.
 LUMEN_API char* lumen_bin_bench(int w, int h, int iters);
 LUMEN_API void lumen_free(char* p);
+
+// Frame pool: count AHardwareBuffers (BLOB, bytes each) for CPU reads and writes and, where the
+// allocator allows, GPU data use (roadmap 3.6, experiment E23). lumen_pool_create returns null and
+// a reason in err on failure. copy_in and write return 0 or a negative errno/status; write creates
+// path, writes the first bytes of the buffer and fsyncs it.
+typedef struct lumen_pool lumen_pool;
+LUMEN_API lumen_pool* lumen_pool_create(int count, size_t bytes, char* err, size_t errlen);
+LUMEN_API int lumen_pool_count(const lumen_pool* p);
+LUMEN_API size_t lumen_pool_bytes(const lumen_pool* p);
+LUMEN_API int lumen_pool_gpu(const lumen_pool* p);
+LUMEN_API int lumen_pool_copy_in(lumen_pool* p, int index, const void* src, size_t bytes);
+LUMEN_API int lumen_pool_write(lumen_pool* p, int index, const char* path, size_t bytes);
+LUMEN_API void lumen_pool_free(lumen_pool* p);
+// lumen_pool_bench: allocate a pool, copy a synthetic frame into every buffer and, when dir is not
+// null, write the pool to files in dir (deleted afterwards), timing each step.
+LUMEN_API char* lumen_pool_bench(int count, size_t bytes, const char* dir);
 
 #ifdef __cplusplus
 }

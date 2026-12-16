@@ -13,7 +13,7 @@ CXX := clang++
 TARGET := --target=aarch64-linux-android33
 CXXFLAGS := $(TARGET) -std=c++17 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	-ffunction-sections -fdata-sections -Iinclude
-SRCS := src/core.cpp src/cl_loader.cpp
+SRCS := src/core.cpp src/cl_loader.cpp src/pool.cpp
 
 .PHONY: lib cli clean
 lib: $(LIBDIR)/liblumen.so $(LIBDIR)/libc++_shared.so

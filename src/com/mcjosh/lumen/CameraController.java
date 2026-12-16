@@ -141,6 +141,7 @@ final class CameraController {
     private final Map<Long, TotalCaptureResult> rawResults = new HashMap<>();
     private final java.util.Set<Long> rawDropped = new java.util.HashSet<>();   // failed shots' RAW timestamps
     private final List<PhysOut> physOuts = new ArrayList<>();   // experiment: physical camera streams
+    private RawRing ring;            // experiment E23: RAW ring on the repeating request
 
     /**
      * An experiment stream bound to one physical camera, with the current shot's frame and physical
@@ -174,16 +175,18 @@ final class CameraController {
     // when that file is non-empty. Reloaded on every camera open.
     static final String EXP_TAG = "LumenExp";
     private final File experimentFile;
+    private final File cacheDir;     // internal app storage (E23 write test)
     private Experiment exp = new Experiment();
     private boolean fromFile;
     private boolean dumpedPreview;
     private long stillRequestedNs;
 
-    CameraController(CameraManager manager, Listener listener, MediaSaver saver, File experimentFile) {
+    CameraController(CameraManager manager, Listener listener, MediaSaver saver, File experimentFile, File cacheDir) {
         this.manager = manager;
         this.listener = listener;
         this.saver = saver;
         this.experimentFile = experimentFile;
+        this.cacheDir = cacheDir;
     }
 
     // ---------------------------------------------------------------- public API (any thread)
@@ -600,6 +603,11 @@ final class CameraController {
                 physOuts.add(po);
                 Log.i(EXP_TAG, "physical stream " + ps2 + " -> " + sz);
             }
+            if (exp.ring) {
+                ring = RawRing.create(lens.chars, exp.ringFormat, exp.ringMaxImages, exp.ringHold,
+                        exp.ringSeconds, exp.ringSnapshot, cacheDir, experimentFile.getParentFile());
+                if (ring != null) outs.add(new OutputConfiguration(ring.reader.getSurface()));
+            }
             if (exp.extraYuv != null) {
                 // Experiment: an extra YUV stream (like MIUI's analysis callback) that the preview feeds.
                 extraYuvReader = ImageReader.newInstance(exp.extraYuv.getWidth(), exp.extraYuv.getHeight(),
@@ -619,10 +627,10 @@ final class CameraController {
                             session = s;
                             if (fromFile) {
                                 Log.i(EXP_TAG, String.format(Locale.US,
-                                        "session configured: type=0x%x preview=%s still=%s fmt=0x%x usage=%s maxImages=%d raw=%b extraYuv=%s phys=%s",
+                                        "session configured: type=0x%x preview=%s still=%s fmt=0x%x usage=%s maxImages=%d raw=%b extraYuv=%s phys=%s ring=%b",
                                         sessionType, ps, stillSize, stillFormat,
                                         exp.stillUsage == null ? "default" : "0x" + Long.toHexString(exp.stillUsage),
-                                        stillImages, raw, exp.extraYuv, exp.phys));
+                                        stillImages, raw, exp.extraYuv, exp.phys, ring != null));
                             }
                             startPreview();
                             listener.onOpened(lens, ps);
@@ -658,6 +666,7 @@ final class CameraController {
         activePhysicalId = null;
         preview.addTarget(previewSurface);
         if (extraYuvReader != null) preview.addTarget(extraYuvReader.getSurface());
+        if (ring != null) preview.addTarget(ring.reader.getSurface());
         preview.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
         preview.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
         if (lens.hasContinuousAf) {
@@ -880,7 +889,14 @@ final class CameraController {
             process(partial);
         }
         @Override public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult result) {
+            if (ring != null) ring.onResult(result);
             process(result);
+        }
+        @Override public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r, CaptureFailure f) {
+            if (ring != null) ring.onFailed();
+        }
+        @Override public void onCaptureBufferLost(CameraCaptureSession s, CaptureRequest r, Surface target, long frame) {
+            if (ring != null && target == ring.reader.getSurface()) ring.onLost();
         }
     };
 
@@ -1429,6 +1445,7 @@ final class CameraController {
             rawReader = null;
         }
         if (extraYuvReader != null) { extraYuvReader.close(); extraYuvReader = null; }
+        if (ring != null) { ring.close(); ring = null; }
         for (Image i : rawImages.values()) i.close();
         rawImages.clear();
         rawResults.clear();

@@ -35,6 +35,14 @@ import java.util.Locale;
  *                                             (HiresShading; the 108MP recipe turns it on)
  * native.bench = on                          log NativeCore's OpenCL probe and binning benchmark
  *                                             when the experiment loads (no camera streams)
+ * ring         = on                          E23: RAW ring on the repeating preview request (RawRing)
+ * ring.format  = raw10 | raw16               ring stream format (default raw10, the largest size)
+ * ring.maxImages = 13                        ring ImageReader buffers (default hold + 5)
+ * ring.hold    = 8                           newest frames the ring keeps (default 8)
+ * ring.seconds = 60                          final report after this long (default 60)
+ * ring.snapshot = 20                         at this second copy the held frames into an
+ *                                             AHardwareBuffer pool and write them to app storage
+ *                                             (0 = never; default 20)
  * base         = photo | night | pro | hires  start from that mode's built-in recipe; the file's
  *                                             lines are added after it (later lines win)
  * camera       = 0                           open this camera id (overrides the lens chips)
@@ -104,13 +112,17 @@ final class Experiment {
     boolean lumenShading;
     boolean physSeparate;
     boolean nativeBench;
+    boolean ring;
+    String ringFormat = "raw10";
+    Integer ringMaxImages;
+    int ringHold = 8, ringSeconds = 60, ringSnapshot = 20;
 
     boolean isEmpty() {
         return session.isEmpty() && preview.isEmpty() && still.isEmpty() && sessionType == null
                 && stillSize == null && stillFormat == null && stillUsage == null && stillMaxImages == null
                 && previewSize == null && cameraId == null && base == null && raw == null
                 && stillWithPreview == null && stillTemplate == null && extraYuv == null && !swapChroma && !lumenShading
-                && phys.isEmpty() && !physSeparate && !nativeBench;
+                && phys.isEmpty() && !physSeparate && !nativeBench && !ring;
     }
 
     int entryCount() {
@@ -120,7 +132,7 @@ final class Experiment {
                 + (cameraId != null ? 1 : 0) + (base != null ? 1 : 0) + (raw != null ? 1 : 0)
                 + (stillWithPreview != null ? 1 : 0) + (stillTemplate != null ? 1 : 0) + (extraYuv != null ? 1 : 0)
                 + (swapChroma ? 1 : 0) + (lumenShading ? 1 : 0) + phys.size() + (physSeparate ? 1 : 0)
-                + (nativeBench ? 1 : 0);
+                + (nativeBench ? 1 : 0) + (ring ? 1 : 0);
     }
 
     static Experiment load(File file) {
@@ -228,6 +240,27 @@ final class Experiment {
                 return;
             case "native.bench":
                 nativeBench = parseBool(rhs);
+                return;
+            case "ring":
+                ring = parseBool(rhs);
+                return;
+            case "ring.format":
+                ringFormat = rhs.toLowerCase(Locale.US);
+                if (!ringFormat.equals("raw10") && !ringFormat.equals("raw16")) {
+                    throw new IllegalArgumentException("ring.format must be raw10 or raw16");
+                }
+                return;
+            case "ring.maxImages":
+                ringMaxImages = Integer.decode(rhs);
+                return;
+            case "ring.hold":
+                ringHold = Integer.decode(rhs);
+                return;
+            case "ring.seconds":
+                ringSeconds = Integer.decode(rhs);
+                return;
+            case "ring.snapshot":
+                ringSnapshot = Integer.decode(rhs);
                 return;
             case "still.swapChroma":
                 swapChroma = parseBool(rhs);
