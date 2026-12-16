@@ -264,6 +264,14 @@ final class CameraController {
         if (fromFile) {
             exp = file;
             Log.i(EXP_TAG, "experiment active for camera " + lens.id + ": " + exp.entryCount() + " entries");
+            if (exp.nativeBench) {
+                // Off the camera thread: the benchmark takes about a second.
+                new Thread(() -> {
+                    for (String line : NativeCore.report(4000, 3000, 10).split("\n")) {
+                        Log.i(EXP_TAG, "native: " + line);
+                    }
+                }, "native-bench").start();
+            }
         } else {
             exp = mode.recipe(lens);
         }

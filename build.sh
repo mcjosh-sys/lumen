@@ -1,5 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Builds dist/Lumen.apk on-device. Requires: openjdk, aapt, aapt2, d8, apksigner, dex2jar (Termux pkgs).
+# Builds dist/Lumen.apk on-device. Requires: openjdk, aapt, aapt2, d8, apksigner, dex2jar, clang,
+# make, patchelf (Termux pkgs).
 #   ./build.sh            build
 #   ./build.sh install    build, install with root, launch
 set -e
@@ -42,6 +43,10 @@ rm -rf build && mkdir -p build/gen build/classes build/dex dist
 aapt2 compile --dir res -o build/res.zip
 aapt2 link -o build/unsigned.apk -I "$FW_RES" --manifest AndroidManifest.xml --java build/gen build/res.zip
 
+# 3b. Native core: liblumen.so plus the bundled libc++_shared.so, checked by native/check-elf.sh.
+#     Needs clang, make and patchelf (Termux pkgs).
+make -s -C native lib LIBDIR="$PWD/build/native/lib/arm64-v8a"
+
 # 4. Compile + dex
 javac -source 17 -target 17 -Xlint:-options -nowarn -encoding UTF-8 -cp "$STUBS" -d build/classes \
     $(find src -name '*.java') build/gen/com/mcjosh/lumen/R.java
@@ -52,6 +57,7 @@ d8 --min-api 33 --output build/dex $D8_CP build/classes.jar
 
 # 5. Pack, align, sign
 (cd build/dex && aapt add ../unsigned.apk classes.dex >/dev/null)
+(cd build/native && aapt add ../unsigned.apk lib/arm64-v8a/liblumen.so lib/arm64-v8a/libc++_shared.so >/dev/null)
 python3 tools/zipalign.py build/unsigned.apk build/aligned.apk
 apksigner sign $SIGN_ARGS --out dist/Lumen.apk build/aligned.apk
 rm -f dist/Lumen.apk.idsig

@@ -1,0 +1,35 @@
+// lumen_core: Lumen's native image-processing core (roadmap 3.1/3.3).
+// Plain C API so the same code serves the app (through JNI, liblumen.so) and lumen-cli.
+#pragma once
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define LUMEN_API __attribute__((visibility("default")))
+
+// 2x2 box average of a 16-bit frame (e.g. a RAW16 Bayer mosaic, one value per photosite):
+// out[y][x] = (in[2y][2x] + in[2y][2x+1] + in[2y+1][2x] + in[2y+1][2x+1] + 2) >> 2.
+// w and h must be even; in_stride and out_stride are in pixels. Scalar reference and NEON
+// versions give identical results.
+LUMEN_API void lumen_bin2x2_u16_ref(const uint16_t* in, int w, int h, int in_stride,
+                                    uint16_t* out, int out_stride);
+LUMEN_API void lumen_bin2x2_u16(const uint16_t* in, int w, int h, int in_stride,
+                                uint16_t* out, int out_stride);
+
+// Reports. Each returns a malloc'd UTF-8 text the caller releases with lumen_free.
+// lumen_cl_probe: the OpenCL platform and device (loaded with dlopen, so the library works on
+// devices without OpenCL), the extensions Lumen relies on and whether a low-priority context
+// can be made.
+LUMEN_API char* lumen_cl_probe(void);
+// lumen_bin_bench: 2x2 binning of a synthetic w x h frame (median of iters runs) on the CPU
+// (scalar, NEON on 1 and 4 threads) and on the GPU (copy-in/copy-out and mapped buffers),
+// with an exact comparison of every result against the scalar reference.
+LUMEN_API char* lumen_bin_bench(int w, int h, int iters);
+LUMEN_API void lumen_free(char* p);
+
+#ifdef __cplusplus
+}
+#endif
