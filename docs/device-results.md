@@ -432,3 +432,56 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
 - The 108MP still's own AWB reads about 0.03–0.06 warmer in ln(R/B) than the 12MP DNG of the same
   light (T8, EXTREME, MID). The white-balance ramp ends come from DNGs, so for 108MP stills the WB
   part runs about 0.1 high. The fitted needs above already include that.
+
+## E30: OpenCL on the Adreno 660 and the native core (2026-12-16, no camera)
+- `/vendor/lib64/libOpenCL.so` is in `/vendor/etc/public.libraries.txt`, so apps can load it (with
+  `<uses-native-library android:name="libOpenCL.so" android:required="false"/>` at target SDK 31+).
+  The same list also has `libcdsprpc.so` (Hexagon FastRPC) and `libSNPE.so`, which are leads for
+  6.3.
+- clinfo (Termux, `LD_LIBRARY_PATH=/vendor/lib64`): QUALCOMM Adreno 660, OpenCL 2.0 (C 2.0), driver
+  build 05/19/25, 3 compute units, 1 GiB max allocation, 5.5 GiB global memory, 32 KiB local memory,
+  work groups up to 1024, preferred multiple 128, images up to 16384², fp16 (`cl_khr_fp16`).
+  - Extensions Lumen relies on are all present: `cl_qcom_android_ahardwarebuffer_host_ptr`
+    (zero-copy import of camera buffers), `cl_qcom_ext_host_ptr` and `_iocoherent`,
+    `cl_qcom_priority_hint`, `cl_qcom_perf_hint`, `cl_khr_image2d_from_buffer`, `cl_khr_subgroups`,
+    `cl_qcom_reqd_sub_group_size`. Also present: `cl_qcom_ml_ops` and `cl_qcom_dot_product8`.
+  - A context with `CL_CONTEXT_PRIORITY_HINT_QCOM` = `CL_PRIORITY_HINT_LOW_QCOM` (0x40C9 = 0x40CC,
+    from Qualcomm's cl_ext_qcom.h, not in the Khronos headers) is accepted.
+- Native core (`native/`, roadmap 3.1):
+  - `liblumen.so` is built by `native/Makefile` from `build.sh` with Termux clang
+    (`--target=aarch64-linux-android33`, 16 KB segments). It loads OpenCL with dlopen, so it also
+    works without it.
+  - Termux's `libc++_shared.so` is bundled; Termux has no static libc++.
+  - Termux clang always adds RUNPATH=$PREFIX/lib, so `patchelf --remove-rpath` strips it.
+    `native/check-elf.sh` fails the build on any RUNPATH or non-public NEEDED library.
+  - The APK carries `lib/arm64-v8a/liblumen.so` (33 KB) and `libc++_shared.so` (1.4 MB), compressed
+    and extracted at install.
+  - `lumen-cli` (Termux, same sources) runs through a wrapper. Termux reaches the vendor library only
+    with `LD_LIBRARY_PATH=/vendor/lib64`, whose own older `libc++_shared.so` would then shadow
+    Termux's, so the wrapper preloads Termux's copy. The vendor path is tried before the soname,
+    because under Termux the soname finds Termux's driverless ICD loader.
+- 2x2 binning of a synthetic 4000x3000 16-bit frame (24 MB in, 6 MB out). Medians:
+
+  | Path | Time |
+  |---|---|
+  | CPU scalar | 3.46 ms |
+  | NEON, 1 thread | 1.47 ms |
+  | NEON, 4 threads spawned per call | 15–20 ms |
+  | memcpy of the input | 2.1–2.7 ms |
+  | GPU kernel alone | 0.83–0.87 ms |
+  | GPU copy in + kernel + copy out | 3.7–4.0 ms |
+  | GPU mapped buffers (kernel + map output) | 1.3–1.7 ms |
+  | GPU program build | 26 ms (108 ms in a fresh process) |
+
+  Every path is bit-identical to the scalar reference.
+- Conclusions for 3.3:
+  - OpenCL is the backend.
+  - Frames must reach the GPU through mapped or imported buffers (AHardwareBuffer), because copying
+    costs more than the kernel.
+  - Threads per call are counterproductive for millisecond kernels, so use a persistent pool on the
+    big cores.
+  - Cache program binaries.
+- JNI: `NativeCore` (Java) → `liblumen.so` → vendor OpenCL works under ART. Checked with
+  `app_process` as root and the APK on the class path, with the same report and identical results.
+  Still open: the load inside the app's own linker namespace. Run an experiment file with
+  `native.bench = on`, which logs the report under LumenExp.
