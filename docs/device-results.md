@@ -483,5 +483,53 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
   - Cache program binaries.
 - JNI: `NativeCore` (Java) → `liblumen.so` → vendor OpenCL works under ART. Checked with
   `app_process` as root and the APK on the class path, with the same report and identical results.
-  Still open: the load inside the app's own linker namespace. Run an experiment file with
-  `native.bench = on`, which logs the report under LumenExp.
+  In the app (2026-12-16, `native.bench = on`): the class-loader namespace lists
+  `uses_libraries=libOpenCL.so`, `liblumen.so` loads, the probe matches and every output is
+  identical. Times in the app at camera start (preview running) are slower: NEON 4.6 ms, GPU kernel
+  1.05–1.15 ms, mapped GPU 2.1 ms, program build 74 ms.
+
+## E23: RAW10 ring on camera 0 (2026-12-16, harness `ring = on`, E23/R1–R3)
+- Harness: `RawRing` adds a RAW ImageReader to the session and to the repeating preview request,
+  keeps the newest `ring.hold` frames on its own thread, and logs fps and gaps from sensor
+  timestamps, lost buffers, failed requests, arrival delay, result keys and memory. At
+  `ring.snapshot` seconds it copies the held frames into a pool of AHardwareBuffers (`liblumen.so`,
+  BLOB, CPU + GPU data usage) and writes the pool to internal and shared app storage with an fsync
+  per file. `ring.sh` runs a file without tapping. Indoor room light, phone still.
+- Results (hold 8, maxImages 13, preview 1600x1200 on the same request):
+
+  | Run | Frames | Rate | Dropped | Arrival delay | Copy 8 into pool | Write 8, internal / shared |
+  |---|---|---|---|---|---|---|
+  | R1 op 0, RAW10 (15.0 MB) | 887 in 29.5 s | 30.04 fps | 0 | 70/74 ms | 37 ms (120 MB) | 488 / 524 ms |
+  | R2 op 0, RAW16 (24.0 MB) | 729 in 24.3 s | 29.96 fps | 2, both at start | 70/74 ms | 57 ms (192 MB) | 796 / 730 ms |
+  | R3 op 0x8001, RAW10 | 611 in 24.4 s | 25.00 fps | 0 | 96/102 ms | 43 ms (120 MB) | 546 / 494 ms |
+
+  Arrival delay = app receipt minus SENSOR_TIMESTAMP, median/p95. No buffer was lost and no request
+  failed in any run, and frames kept arriving on time during the copy and the writes.
+- RAW10 4000x3000: plane 15,024,000 bytes, row stride 5008 (5000 + 8 padding), min frame 33.3 ms,
+  stall 0. RAW16: row stride 8000. Timestamp source is REALTIME.
+- Every result (887/887, 729/729, 611/611) carries SENSOR_NOISE_PROFILE, SENSOR_DYNAMIC_BLACK_LEVEL
+  and SENSOR_DYNAMIC_WHITE_LEVEL. At analog ISO ~2004: the noise model is S 0.00303, O 2.77e-05,
+  the same for all four CFA channels and independent of the post-RAW boost. Black is 64 on every
+  channel and white 1023. Rolling-shutter skew 27.51 ms.
+- HAL AE on this request caps analog ISO at ~2004. In room light op 0 holds 30 fps (exposure
+  20–30 ms) and makes up the rest with CONTROL_POST_RAW_SENSITIVITY_BOOST (1.1–4.7x, applied after
+  RAW), so ring frames are already up to ~2 stops darker than the processed preview. Op 0x8001
+  lets exposure run to 40 ms (25 fps) at the same fps range [12, 30], with a longer delay.
+- Pool: the first copy into each fresh buffer costs 16–23 ms (mapping), later ones 2–5 ms (memcpy
+  speed). Allocating the pool took 46–445 ms (the 445 ms case came with low-memory kills of cached
+  apps), so the pool is allocated when the camera opens, not at the shutter. From Termux the same
+  write runs at 144 MB/s (833 ms).
+- App memory (in-app Debug.MemoryInfo): PSS ~112–116 MB with the ring running, ~142 MB after the
+  write test (native heap +29 MB). Graphics shows ~85–92 MB for RAW10 and RAW16 alike, so it does
+  not count the ring and pool buffers in full. A dmabuf-level measure is still open.
+- Verdicts:
+  - 3.4 works as planned: a RAW10 ring at 30 fps holding 8 frames with maxImages 13, no stalls.
+    Zero-lag frames are in the app ~70 ms after exposure start.
+  - RAW10, not RAW16: same rate with 37% less memory, copy and disk traffic. The merge unpacks on
+    the GPU.
+  - Op 0 for the ring: full 30 fps and the shortest delay.
+  - Decision 5 stays memory-first. Writing 8 frames takes ~0.5 s (above the 300 ms persist-first
+    bar), while copying them into the pool takes ~40 ms, so the shutter copies and the write runs
+    in the background.
+  - 3.10 can start from the HAL noise profile as a prior, and the per-frame black level removes the
+    need to estimate black from optical-black rows.
