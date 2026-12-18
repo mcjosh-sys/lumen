@@ -14,30 +14,95 @@
 
 namespace lumen {
 
-bool merge_frames(const Burst& b, const std::vector<std::vector<uint16_t>>& raw, int first, MergeParams mp,
-                  MergeRun* run) {
-    int n = static_cast<int>(raw.size());
-    if (n < 1 || first < 0 || first + n > b.count) return false;
+namespace {
+
+double now_ms() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+// The merge inputs for burst frames first .. first + n - 1 (raw left null), with mp's noise model,
+// white level and reference set for them; sets up run.
+std::vector<MergeInput> merge_inputs(const Burst& b, int first, int n, MergeParams* mp, MergeRun* run) {
     const FrameMeta& newest = b.frames[first + n - 1];
     double newest_exp = newest.exposure_ns * newest.iso;
     std::vector<MergeInput> in(n);
     run->scale.assign(n, 1.f);
     for (int k = 0; k < n; k++) {
         const FrameMeta& m = b.frames[first + k];
-        in[k].raw = raw[k].data();
         memcpy(in[k].black, m.black, sizeof m.black);
         double e = m.exposure_ns * m.iso;
         in[k].scale = e > 0 && newest_exp > 0 ? static_cast<float>(newest_exp / e) : 1.f;
         run->scale[k] = in[k].scale;
     }
-    memcpy(mp.noise_s, newest.noise_s, sizeof mp.noise_s);
-    memcpy(mp.noise_o, newest.noise_o, sizeof mp.noise_o);
-    mp.white = newest.white;
-    if (mp.ref >= 0) mp.ref -= first;
+    memcpy(mp->noise_s, newest.noise_s, sizeof mp->noise_s);
+    memcpy(mp->noise_o, newest.noise_o, sizeof mp->noise_o);
+    mp->white = newest.white;
+    if (mp->ref >= 0) mp->ref -= first;
     run->out.assign(static_cast<size_t>(b.width) * b.height, 0.f);
     run->first = first;
+    return in;
+}
+
+}  // namespace
+
+bool merge_frames(const Burst& b, const std::vector<std::vector<uint16_t>>& raw, int first, MergeParams mp,
+                  MergeRun* run) {
+    int n = static_cast<int>(raw.size());
+    if (n < 1 || first < 0 || first + n > b.count) return false;
+    std::vector<MergeInput> in = merge_inputs(b, first, n, &mp, run);
+    for (int k = 0; k < n; k++) in[k].raw = raw[k].data();
     if (!merge_bayer(b.width, b.height, in.data(), n, mp, run->out.data(), &run->stats)) return false;
     run->ref = first + run->stats.ref;
+    return true;
+}
+
+bool merge_packed(const Burst& b, const std::vector<const uint8_t*>& packed, int first, MergeParams mp,
+                  bool uncached, MergeRun* run) {
+    int n = static_cast<int>(packed.size());
+    if (n < 1 || first < 0 || first + n > b.count) return false;
+    std::string gpu_error;
+    if (mp.gpu) {
+        MergeParams gp = mp;
+        std::vector<MergeInput> in = merge_inputs(b, first, n, &gp, run);
+        PackedFrames pf;
+        pf.width = b.width;
+        pf.height = b.height;
+        pf.row_stride = b.row_stride;
+        pf.raw10 = b.raw10;
+        pf.data = packed;
+        MergeStats st;
+        if (merge_packed_gpu(pf, in.data(), n, gp, run->out.data(), &st, &gpu_error)) {
+            run->stats = std::move(st);
+            run->ref = first + run->stats.ref;
+            run->unpack_ms = 0;
+            return true;
+        }
+    }
+    // One thread per frame. Byte-wise unpacking straight from uncached memory took ~1.4 s for 8
+    // frames, so such frames are bulk-copied into cached memory first.
+    double t0 = now_ms();
+    const size_t npx = static_cast<size_t>(b.width) * b.height, frame_bytes = static_cast<size_t>(b.row_stride) * b.height;
+    std::vector<std::vector<uint16_t>> raw(n, std::vector<uint16_t>(npx));
+    std::vector<std::thread> workers;
+    for (int k = 0; k < n; k++) {
+        workers.emplace_back([&, k] {
+            if (uncached) {
+                std::vector<uint8_t> scratch(packed[k], packed[k] + frame_bytes);
+                unpack_raw(scratch.data(), b.width, b.height, b.row_stride, b.raw10, raw[k].data());
+            } else {
+                unpack_raw(packed[k], b.width, b.height, b.row_stride, b.raw10, raw[k].data());
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    double unpack_ms = now_ms() - t0;
+    if (!merge_frames(b, raw, first, mp, run)) return false;
+    run->unpack_ms = unpack_ms;
+    // The full pipeline's failure, and the merge-only GPU attempt's if that failed differently.
+    std::string& e = run->stats.gpu_error;
+    if (!gpu_error.empty()) e = e.empty() || e == gpu_error ? gpu_error : gpu_error + "; merge alone: " + e;
     return true;
 }
 
@@ -46,12 +111,6 @@ bool merge_frames(const Burst& b, const std::vector<std::vector<uint16_t>>& raw,
 using namespace lumen;
 
 namespace {
-
-double now_ms() {
-    timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
-}
 
 char* dup(const std::string& s) {
     char* p = static_cast<char*>(malloc(s.size() + 1));
@@ -73,43 +132,23 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
     Burst b;
     std::string err;
     if (!parse_manifest(manifest, manifest_len, count, &b, &err)) return dup("error: " + err);
-    size_t npx = static_cast<size_t>(b.width) * b.height;
-    std::vector<std::vector<uint16_t>> raw(count, std::vector<uint16_t>(npx));
-    // GPU-usable pool buffers are uncached for the CPU: byte-wise unpacking straight from them
-    // took ~1.4 s for 8 frames, so those are bulk-copied into cached memory first. One thread per
-    // frame.
-    const bool uncached = lumen_pool_gpu(pool) != 0;
-    std::vector<int> locked(count, 0);
-    std::vector<std::thread> workers;
-    size_t frame_bytes = static_cast<size_t>(b.row_stride) * b.height;
+    // The pool buffers stay locked (readable) for the whole merge.
+    std::vector<const uint8_t*> packed(count);
     for (int i = 0; i < count; i++) {
-        workers.emplace_back([&, i] {
-            const void* src = lumen_pool_lock(pool, i);
-            if (!src) return;
-            if (uncached) {
-                std::vector<uint8_t> scratch(frame_bytes);
-                memcpy(scratch.data(), src, frame_bytes);
-                lumen_pool_unlock(pool, i);
-                unpack_raw(scratch.data(), b.width, b.height, b.row_stride, b.raw10, raw[i].data());
-            } else {
-                unpack_raw(static_cast<const uint8_t*>(src), b.width, b.height, b.row_stride, b.raw10,
-                           raw[i].data());
-                lumen_pool_unlock(pool, i);
-            }
-            locked[i] = 1;
-        });
-    }
-    for (auto& w : workers) w.join();
-    for (int i = 0; i < count; i++) {
-        if (!locked[i]) return dup("error: can't lock pool buffer " + std::to_string(i));
+        packed[i] = static_cast<const uint8_t*>(lumen_pool_lock(pool, i));
+        if (!packed[i]) {
+            for (int k = 0; k < i; k++) lumen_pool_unlock(pool, k);
+            return dup("error: can't lock pool buffer " + std::to_string(i));
+        }
     }
     double t1 = now_ms();
     MergeParams mp;
     mp.threads = threads;
     mp.gpu = (flags & LUMEN_MERGE_CPU) == 0;
     MergeRun run;
-    if (!merge_frames(b, raw, 0, mp, &run)) return dup("error: merge failed");
-    raw.clear();
+    bool merged = merge_packed(b, packed, 0, mp, lumen_pool_gpu(pool) != 0, &run);
+    for (int i = 0; i < count; i++) lumen_pool_unlock(pool, i);
+    if (!merged) return dup("error: merge failed");
     double t2 = now_ms();
     DngOptions o;
     o.frames_merged = count;
@@ -118,10 +157,25 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
     double t3 = now_ms();
     const MergeStats& st = run.stats;
     char buf[512];
+    std::string report;
+    if (st.gpu_align) {
+        snprintf(buf, sizeof buf,
+                 "ok: %d frames, reference %d; lock %.0f ms, merge %.0f ms all on the GPU (upload %.0f, unpack %.0f, "
+                 "align %.0f, merge %.0f), DNG %.0f ms; GPU align kernels %.0f ms, merge kernels %.0f ms, read %.0f ms",
+                 count, run.ref, t1 - t0, t2 - t1, st.gpu_upload_ms, st.gray_ms, st.align_ms, st.merge_ms, t3 - t2,
+                 st.gpu_align_ms, st.gpu_kernel_ms, st.gpu_read_ms);
+        report = buf;
+        if (st.gpu_build_ms > 0) {
+            snprintf(buf, sizeof buf, ", build %.0f ms", st.gpu_build_ms);
+            report += buf;
+        }
+        return dup(report);
+    }
     snprintf(buf, sizeof buf,
              "ok: %d frames, reference %d; unpack %.0f ms, merge %.0f ms (align %.0f, %s %.0f), DNG %.0f ms",
-             count, run.ref, t1 - t0, t2 - t1, st.align_ms, st.gpu ? "GPU" : "CPU", st.merge_ms, t3 - t2);
-    std::string report = buf;
+             count, run.ref, t1 - t0 + run.unpack_ms, t2 - t1 - run.unpack_ms, st.align_ms, st.gpu ? "GPU" : "CPU",
+             st.merge_ms, t3 - t2);
+    report = buf;
     if (st.gpu) {
         snprintf(buf, sizeof buf, "; GPU upload %.0f ms, kernels %.0f ms, read %.0f ms", st.gpu_upload_ms,
                  st.gpu_kernel_ms, st.gpu_read_ms);
@@ -133,5 +187,6 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
     } else if (mp.gpu) {
         report += "; GPU unavailable: " + st.gpu_error;
     }
+    if (st.gpu && !st.gpu_error.empty()) report += "; full GPU pipeline failed: " + st.gpu_error;
     return dup(report);
 }

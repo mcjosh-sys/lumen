@@ -134,7 +134,7 @@ uint64_t tile_dist(const Img& r, const Img& a, int x0, int y0, int dx, int dy, b
             } else {
                 uint64_t row2 = 0;
                 for (int x = 0; x < kTile; x++) {
-                    int d = rr[x] - ar[x];
+                    int64_t d = rr[x] - ar[x];
                     row2 += static_cast<uint64_t>(d * d);
                 }
                 s += row2;
@@ -144,8 +144,8 @@ uint64_t tile_dist(const Img& r, const Img& a, int x0, int y0, int dx, int dy, b
     }
     for (int y = 0; y < kTile; y++) {
         for (int x = 0; x < kTile; x++) {
-            int d = r.at(x0 + x, y0 + y) - a.at(x0 + x + dx, y0 + y + dy);
-            s += l1 ? static_cast<uint64_t>(abs(d)) : static_cast<uint64_t>(d * d);
+            int64_t d = r.at(x0 + x, y0 + y) - a.at(x0 + x + dx, y0 + y + dy);
+            s += static_cast<uint64_t>(l1 ? (d < 0 ? -d : d) : d * d);
         }
     }
     return s;
@@ -302,9 +302,9 @@ bool merge_bayer(int width, int height, const MergeInput* frames, int count, con
     // Merge, per Bayer plane, 16x16 tiles at a stride of 8 with a raised cosine window.
     const int pw = width / 2, ph = height / 2;
     const int nx = tiles_for(pw), ny = tiles_for(ph);
-    if (p.gpu) {
-        // The same merge in OpenCL (merge_cl.cpp); the CPU version below is the fallback.
-        std::vector<int16_t> offs(static_cast<size_t>(count) * nx * ny * 2, 0);
+    std::vector<int16_t> offs;
+    if (p.gpu || p.stats) {
+        offs.assign(static_cast<size_t>(count) * nx * ny * 2, 0);
         for (int z = 0; z < count; z++) {
             if (z == ref) continue;
             for (size_t t = 0; t < field[z].v.size(); t++) {
@@ -312,13 +312,16 @@ bool merge_bayer(int width, int height, const MergeInput* frames, int count, con
                 offs[(static_cast<size_t>(z) * nx * ny + t) * 2 + 1] = field[z].v[t].dy;
             }
         }
-        if (merge_tiles_gpu(width, height, frames, count, ref, offs.data(), nx, ny, p, out, &st, &st.gpu_error)) {
-            st.gpu = true;
-            st.merge_ms = now_ms() - t2;
-            if (stats) *stats = st;
-            return true;
-        }
     }
+    // The same merge in OpenCL (merge_cl.cpp); the CPU version below is the fallback.
+    if (p.gpu && merge_tiles_gpu(width, height, frames, count, ref, offs.data(), nx, ny, p, out, &st, &st.gpu_error)) {
+        st.gpu = true;
+        st.merge_ms = now_ms() - t2;
+        if (p.stats) st.offsets = std::move(offs);
+        if (stats) *stats = st;
+        return true;
+    }
+    if (p.stats) st.offsets = std::move(offs);
     float win[16];
     double w2 = 0;
     for (int k = 0; k < 16; k++) {

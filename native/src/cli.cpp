@@ -9,14 +9,15 @@
 //   lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu] [--single i]
 //       merged DNG (or one frame, --single, -1 = newest) like the app's Merge mode
 //   lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r]
-//       the GPU merge against the CPU merge: timings and the difference of the outputs
-// The merge runs on the GPU (OpenCL) when it is available; --cpu forces the CPU version.
+//       the GPU pipeline against the CPU merge: timings, reference, offsets and output difference
+// The merge runs entirely on the GPU (OpenCL) when it is available; --cpu forces the CPU version.
 // Render options: --full (bilinear, full resolution; default 2x2 half resolution),
 //   --crop x,y,w,h (sensor pixels), --ev <stops>, --no-boost, --no-rotate, --no-shading.
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <algorithm>
 #include <string>
@@ -178,28 +179,47 @@ static double green_noise(const Burst& b, const float* bayer, const RenderOption
 }
 
 static void print_gpu(const MergeStats& st) {
-    if (st.gpu) {
+    if (st.gpu_align) {
+        printf("  GPU: upload %.0f ms, unpack + pyramid %.0f ms, align %.0f ms (kernels %.1f ms), merge kernels %.1f ms,"
+               " read back %.0f ms",
+               st.gpu_upload_ms, st.gray_ms, st.align_ms, st.gpu_align_ms, st.gpu_kernel_ms, st.gpu_read_ms);
+        if (st.gpu_build_ms > 0) printf(", program build %.0f ms (first use; %s)", st.gpu_build_ms, st.gpu_info.c_str());
+        printf("\n");
+    } else if (st.gpu) {
         printf("  GPU: upload %.0f ms, kernels %.1f ms, read back %.0f ms", st.gpu_upload_ms, st.gpu_kernel_ms,
                st.gpu_read_ms);
         if (st.gpu_build_ms > 0) printf(", program build %.0f ms (first use; %s)", st.gpu_build_ms, st.gpu_info.c_str());
         printf("\n");
+        if (!st.gpu_error.empty()) printf("  full GPU pipeline failed, aligned on the CPU: %s\n", st.gpu_error.c_str());
     } else if (!st.gpu_error.empty()) {
         printf("  GPU merge unavailable, ran on the CPU: %s\n", st.gpu_error.c_str());
     }
 }
 
-// Unpacks the newest n frames from first and merges them, printing the statistics.
-static bool merge_unpacked(const Burst& b, int first, int n, const MergeParams& mp, MergeRun* run) {
-    size_t npx = static_cast<size_t>(b.width) * b.height;
-    std::vector<std::vector<uint16_t>> raw(n, std::vector<uint16_t>(npx));
-    for (int k = 0; k < n; k++) unpack_frame(b, first + k, raw[k].data());
-    if (!merge_frames(b, raw, first, mp, run)) {
+static double now_ms() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+// Frames first .. first + n - 1 as packed bytes.
+static std::vector<const uint8_t*> packed_frames(const Burst& b, int first, int n) {
+    std::vector<const uint8_t*> v(n);
+    for (int k = 0; k < n; k++) v[k] = b.frame(first + k);
+    return v;
+}
+
+// Merges frames first .. first + n - 1 from the packed bytes, printing the statistics.
+static bool merge_burst(const Burst& b, int first, int n, const MergeParams& mp, MergeRun* run) {
+    if (!merge_packed(b, packed_frames(b, first, n), first, mp, false, run)) {
         fprintf(stderr, "merge failed\n");
         return false;
     }
     const MergeStats& st = run->stats;
-    printf("merged %d frames (%d..%d), reference %d, c %.1f: grey %.0f ms, align %.0f ms, merge %.0f ms on the %s\n", n,
-           first, first + n - 1, run->ref, mp.temporal, st.gray_ms, st.align_ms, st.merge_ms, st.gpu ? "GPU" : "CPU");
+    printf("merged %d frames (%d..%d), reference %d, c %.1f: unpack %.0f ms, grey %.0f ms, align %.0f ms, merge %.0f ms"
+           " on the %s\n",
+           n, first, first + n - 1, run->ref, mp.temporal, run->unpack_ms, st.gray_ms, st.align_ms, st.merge_ms,
+           st.gpu_align ? "GPU (all of it)" : st.gpu ? "GPU (merge only)" : "CPU");
     print_gpu(st);
     for (int k = 0; k < n; k++) {
         printf("  frame %d: scale %.3f, mean shift %.1f px", first + k, run->scale[k], st.mean_shift[k]);
@@ -237,7 +257,7 @@ static int cmd_dng(int argc, char** argv) {
     } else {
         int n = frames_wanted > 0 ? std::min(frames_wanted, b.count) : b.count;
         MergeRun run;
-        if (!merge_unpacked(b, b.count - n, n, mp, &run)) return 1;
+        if (!merge_burst(b, b.count - n, n, mp, &run)) return 1;
         data = std::move(run.out);
         meta_frame = run.ref;
         o.frames_merged = n;
@@ -273,7 +293,7 @@ static int cmd_merge(int argc, char** argv) {
     int n = frames_wanted > 0 ? std::min(frames_wanted, b.count) : b.count;
     int first = b.count - n;   // the newest n frames
     MergeRun run;
-    if (!merge_unpacked(b, first, n, mp, &run)) return 1;
+    if (!merge_burst(b, first, n, mp, &run)) return 1;
     std::vector<float>& merged = run.out;
     std::vector<float> reff = frame_float(b, run.ref);
     double nr = green_noise(b, reff.data(), o), nm = green_noise(b, merged.data(), o);
@@ -290,9 +310,10 @@ static int cmd_merge(int argc, char** argv) {
     return 0;
 }
 
-// lumen-cli mergecheck: the same burst merged on the CPU and on the GPU (same reference and
-// alignment), the time of each and how far apart the outputs are. GPU runs after the first show the
-// time without the program build.
+// lumen-cli mergecheck: the same burst merged on the CPU (unpack, align, merge) and by the GPU
+// pipeline from the packed frames: the time of each, whether the reference and every tile offset
+// agree, and how far apart the outputs are. GPU runs after the first show the time without the
+// program builds.
 static int cmd_mergecheck(int argc, char** argv) {
     if (argc < 3) return usage();
     MergeParams mp;
@@ -311,22 +332,58 @@ static int cmd_mergecheck(int argc, char** argv) {
     int n = frames_wanted > 0 ? std::min(frames_wanted, b.count) : b.count;
     int first = b.count - n;
     size_t npx = static_cast<size_t>(b.width) * b.height;
-    std::vector<std::vector<uint16_t>> raw(n, std::vector<uint16_t>(npx));
-    for (int k = 0; k < n; k++) unpack_frame(b, first + k, raw[k].data());
     MergeRun cpu, gpu;
-    mp.gpu = false;
-    if (!merge_frames(b, raw, first, mp, &cpu)) return 1;
-    printf("CPU: reference %d, align %.0f ms, merge %.0f ms\n", cpu.ref, cpu.stats.align_ms, cpu.stats.merge_ms);
+    {
+        double t0 = now_ms();
+        std::vector<std::vector<uint16_t>> raw(n, std::vector<uint16_t>(npx));
+        for (int k = 0; k < n; k++) unpack_frame(b, first + k, raw[k].data());
+        double unpack_ms = now_ms() - t0;
+        mp.gpu = false;
+        if (!merge_frames(b, raw, first, mp, &cpu)) return 1;
+        printf("CPU: reference %d; unpack %.0f ms (one thread), grey %.0f ms, align %.0f ms, merge %.0f ms\n", cpu.ref,
+               unpack_ms, cpu.stats.gray_ms, cpu.stats.align_ms, cpu.stats.merge_ms);
+    }
     mp.gpu = true;
-    mp.ref = cpu.ref;   // the CPU's choice, so both merge the same thing
+    const std::vector<const uint8_t*> packed = packed_frames(b, first, n);
     for (int r = 0; r < runs; r++) {
-        if (!merge_frames(b, raw, first, mp, &gpu)) return 1;
-        if (!gpu.stats.gpu) {
-            printf("GPU merge unavailable: %s\n", gpu.stats.gpu_error.c_str());
+        double t0 = now_ms();
+        if (!merge_packed(b, packed, first, mp, false, &gpu)) return 1;
+        double total = now_ms() - t0;
+        if (!gpu.stats.gpu_align) {
+            printf("GPU pipeline unavailable: %s\n", gpu.stats.gpu_error.c_str());
             return 1;
         }
-        printf("GPU run %d: align %.0f ms, merge %.0f ms\n", r + 1, gpu.stats.align_ms, gpu.stats.merge_ms);
+        printf("GPU run %d: reference %d, %.0f ms in all\n", r + 1, gpu.ref, total);
         print_gpu(gpu.stats);
+    }
+    bool ok = true;
+    if (gpu.ref != cpu.ref) {
+        printf("reference: MISMATCH, CPU %d, GPU %d (the rest compares different merges)\n", cpu.ref, gpu.ref);
+        ok = false;
+    }
+    // Tile offsets, exactly.
+    const std::vector<int16_t>& oc = cpu.stats.offsets;
+    const std::vector<int16_t>& og = gpu.stats.offsets;
+    if (oc.size() != og.size() || oc.empty()) {
+        printf("offsets: MISMATCH in size, CPU %zu, GPU %zu\n", oc.size(), og.size());
+        ok = false;
+    } else {
+        size_t tiles = oc.size() / 2 / n, differ = 0, first_bad = 0;
+        for (size_t t = 0; t < oc.size() / 2; t++) {
+            if (oc[2 * t] != og[2 * t] || oc[2 * t + 1] != og[2 * t + 1]) {
+                if (!differ) first_bad = t;
+                differ++;
+            }
+        }
+        if (differ) {
+            size_t z = first_bad / tiles;
+            printf("offsets: MISMATCH in %zu of %zu tiles; first frame %zu tile %zu: CPU (%d, %d), GPU (%d, %d)\n", differ,
+                   oc.size() / 2, first + z, first_bad % tiles, oc[2 * first_bad], oc[2 * first_bad + 1],
+                   og[2 * first_bad], og[2 * first_bad + 1]);
+            ok = false;
+        } else {
+            printf("offsets: all %zu tiles identical (%d frames x %zu)\n", oc.size() / 2, n, tiles);
+        }
     }
     // Differences in raw units (the output is black-subtracted raw values at the newest exposure).
     double max_abs = 0, sum2 = 0, sum_ref2 = 0;
@@ -344,12 +401,14 @@ static int cmd_mergecheck(int argc, char** argv) {
            "where the CPU has %.2f\n",
            npx, sqrt(sum2 / npx), sqrt(sum_ref2 / npx), max_abs, max_at % b.width, max_at / b.width, cpu.out[max_at]);
     printf("  values off by more than 0.1 DN: %zu, more than 0.5 DN: %zu\n", over_tenth, over_half);
-    printf("  mean Wiener weight per frame, CPU / GPU:");
-    for (int k = 0; k < n; k++) printf(" %.4f/%.4f", cpu.stats.rejected[k], gpu.stats.rejected[k]);
-    printf("\n");
+    printf("  mean shift and mean Wiener weight per frame, CPU / GPU:\n");
+    for (int k = 0; k < n; k++) {
+        printf("    frame %d: %.2f/%.2f px, %.4f/%.4f%s\n", first + k, cpu.stats.mean_shift[k], gpu.stats.mean_shift[k],
+               cpu.stats.rejected[k], gpu.stats.rejected[k], first + k == cpu.ref ? " (reference)" : "");
+    }
     // The DNG keeps value x 16, so 1/16 DN is one DNG code.
-    bool ok = max_abs < 0.5;
-    printf("result: %s\n", ok ? "GPU matches the CPU (all values within 0.5 DN)" : "MISMATCH");
+    ok = ok && max_abs < 0.5;
+    printf("result: %s\n", ok ? "GPU matches the CPU (same reference and offsets, all values within 0.5 DN)" : "MISMATCH");
     return ok ? 0 : 1;
 }
 

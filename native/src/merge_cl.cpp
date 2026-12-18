@@ -222,17 +222,311 @@ void merge_tiles(__global const ushort* frames, int width, int height, int count
     return s;
 }
 
+// The packed-frame pipeline ahead of the merge: unpack, grey pyramid, reference choice and tile
+// alignment, all reproducing merge.cpp's CPU code exactly (integer arithmetic, no contraction), so
+// the GPU alignment gives the same offsets.
+const char* kAlignSource = R"CLC(
+#pragma OPENCL FP_CONTRACT OFF
+
+// Rows 2y and 2y + 1 of frame z, pixels 4g .. 4g + 3: unpacked into frames, and grey pixels 2g and
+// 2g + 1 of row y as merge.cpp's grey(): (2x2 sum - black4) * scale + 0.5, clamped to [0, 65535]
+// and truncated. RAW10 packs 4 pixels in 5 bytes: bits 9..2 of each, then a byte of bits 1..0.
+//   gpar  per frame: black4 (sum of the 4 black levels), scale
+__kernel void unpack_grey(__global const uchar* packed, ulong frame_bytes, int row_stride, int raw10,
+                          int width, int height, __global const float* gpar, __global ushort* frames,
+                          __global ushort* grey) {
+    const int g = get_global_id(0), y = get_global_id(1), z = get_global_id(2);
+    __global const uchar* r0 = packed + z * frame_bytes + (size_t)(2 * y) * row_stride;
+    __global const uchar* r1 = r0 + row_stride;
+    ushort4 a, b;
+    if (raw10) {
+        r0 += 5 * g;
+        r1 += 5 * g;
+        const uint la = r0[4], lb = r1[4];
+        a = (ushort4)((r0[0] << 2) | (la & 3), (r0[1] << 2) | ((la >> 2) & 3),
+                      (r0[2] << 2) | ((la >> 4) & 3), (r0[3] << 2) | ((la >> 6) & 3));
+        b = (ushort4)((r1[0] << 2) | (lb & 3), (r1[1] << 2) | ((lb >> 2) & 3),
+                      (r1[2] << 2) | ((lb >> 4) & 3), (r1[3] << 2) | ((lb >> 6) & 3));
+    } else {
+        a = vload4(g, (__global const ushort*)r0);
+        b = vload4(g, (__global const ushort*)r1);
+    }
+    __global ushort* o = frames + (size_t)z * width * height + (size_t)(2 * y) * width + 4 * g;
+    vstore4(a, 0, o);
+    vstore4(b, 0, o + width);
+    const float black4 = gpar[2 * z], sc = gpar[2 * z + 1];
+    const float v0 = ((float)(a.x + a.y + b.x + b.y) - black4) * sc;
+    const float v1 = ((float)(a.z + a.w + b.z + b.w) - black4) * sc;
+    const ushort2 gv = (ushort2)(convert_ushort(min(65535.f, max(0.f, v0 + 0.5f))),
+                                 convert_ushort(min(65535.f, max(0.f, v1 + 0.5f))));
+    const int gw = width / 2;
+    vstore2(gv, 0, grey + (size_t)z * gw * (height / 2) + (size_t)y * gw + 2 * g);
+}
+
+// One pyramid level: the f x f box average with rounding, as merge.cpp's down().
+__kernel void down(__global const ushort* in, int iw, int ih, __global ushort* out, int ow, int oh, int f) {
+    const int x = get_global_id(0), y = get_global_id(1), z = get_global_id(2);
+    __global const ushort* src = in + (size_t)z * iw * ih + (size_t)(y * f) * iw + x * f;
+    uint s = 0;
+    for (int dy = 0; dy < f; dy++)
+        for (int dx = 0; dx < f; dx++) s += src[dy * iw + dx];
+    out[(size_t)z * ow * oh + (size_t)y * ow + x] = (ushort)((s + f * f / 2) / (f * f));
+}
+
+// merge.cpp's sharpness(): gradient energy on every second pixel of the central 3/4, as exact
+// integers. Each 16x16 work-group writes one partial sum; frame z0 + get_global_id(2).
+__kernel __attribute__((reqd_work_group_size(16, 16, 1)))
+void sharpness(__global const ushort* grey, int w, int h, int z0, __global ulong* partial) {
+    __local ulong red[256];
+    const int xs = w / 8, xe = w * 7 / 8, ys = h / 8, ye = h * 7 / 8;
+    const int x = xs + 2 * (int)get_global_id(0), y = ys + 2 * (int)get_global_id(1);
+    const int lid = get_local_id(1) * 16 + get_local_id(0);
+    ulong v = 0;
+    if (x < xe && y < ye) {
+        __global const ushort* r = grey + (size_t)(z0 + get_global_id(2)) * w * h + (size_t)y * w;
+        const long dx = (int)r[x + 1] - (int)r[x], dy = (int)r[x + w] - (int)r[x];
+        v = (ulong)(dx * dx + dy * dy);
+    }
+    red[lid] = v;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = 128; s > 0; s >>= 1) {
+        if (lid < s) red[lid] += red[lid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0)
+        partial[(get_global_id(2) * get_num_groups(1) + get_group_id(1)) * get_num_groups(0) + get_group_id(0)] = red[0];
+}
+
+// The best of tile t's three candidates (align_cand_*): the first of the lowest, as merge.cpp.
+// plane: tiles per candidate (count x ny x nx).
+void best_cand(__global const short2* cbest, __global const ulong* cdist, size_t t, size_t plane, short2* c,
+               ulong* d) {
+    short2 bc = cbest[t];
+    ulong bd = cdist[t];
+    for (int k = 1; k < 3; k++) {
+        const ulong dk = cdist[k * plane + t];
+        if (dk < bd) {
+            bd = dk;
+            bc = cbest[k * plane + t];
+        }
+    }
+    *c = bc;
+    *d = bd;
+}
+
+// The end of merge.cpp's align_level(): the lowest of the 2r + 1 search rows (align_search_*), the
+// first in row-major order among equals, replaces the best candidate if it is lower.
+__kernel void align_pick(int ref, int r, __global const short2* cbest, __global const ulong* cdist,
+                         __global const ulong* rows, int nx, int ny, int count, __global short2* field) {
+    const int i = get_global_id(0), j = get_global_id(1), z = get_global_id(2);
+    if (i >= nx) return;
+    const size_t t = ((size_t)z * ny + j) * nx + i;
+    if (z == ref) {
+        field[t] = (short2)(0, 0);
+        return;
+    }
+    const int side = 2 * r + 1;
+    const size_t plane = (size_t)count * ny * nx;
+    short2 c;
+    ulong bd;
+    best_cand(cbest, cdist, t, plane, &c, &bd);
+    int bq = -1;
+    for (int qy = 0; qy < side; qy++) {
+        const ulong key = rows[qy * plane + t];
+        if ((key >> 8) < bd) {
+            bd = key >> 8;
+            bq = qy * side + (int)(key & 255);
+        }
+    }
+    field[t] = bq < 0 ? c : (short2)(c.x + bq % side - r, c.y + bq / side - r);
+}
+
+// L2 distances square |d| <= 65535 with mul24, which the spec leaves implementation-defined above
+// 2^24 - 1 (24-bit inputs, 32-bit result): align_program_locked checks it is exact on this device.
+__kernel void check_mul24(__global const uint* in, __global uint* out) {
+    const int i = get_global_id(0);
+    out[i] = mul24(in[i], in[i]);
+}
+)CLC";
+
+// Generated parts of the alignment kernels. Work items keep a reference row (r0..r15) and a row
+// of the alternate (b0..b<n-1>) in scalar registers: the compiler puts private arrays in scratch
+// memory. Reference rows are aligned 16-byte loads when vec (width a multiple of 8); outside the
+// image, coordinates are clamped as merge.cpp's Img::at.
+
+// Inside a loop over py: declares and loads the rows at R (x0, y0 + py) and A (ax, ay + py). With
+// vec the reference row is two aligned 16-byte loads. chunked: so is the alternate's, as aligned
+// chunks from ax & ~7 shifted by ax & 7 with 3 rounds of selects (the shift is the same for every
+// row): that saves time where there are few sums per load (align_cand: 64 -> 52 ms at level 0),
+// but costs more in registers than it saves in the search (130 -> 217 ms).
+void emit_rows(std::string& s, int n, bool chunked) {
+    const int chunks = (n + 7 + 7) / 8;
+    s += "        int ";
+    for (int k = 0; k < 16; k++) appendf(s, "r%d%s", k, k < 15 ? ", " : ";\n");
+    s += "        int ";
+    for (int k = 0; k < n; k++) appendf(s, "b%d%s", k, k < n - 1 ? ", " : ";\n");
+    if (chunked) {
+        appendf(s, "        if (inside && vec && (ax & ~7) + %d <= w) {\n", 8 * chunks);
+        s += "            __global const ushort8* rr = (__global const ushort8*)(R + (y0 + py) * w + x0);\n"
+             "            __global const ushort8* ar = (__global const ushort8*)(A + (ay + py) * w + (ax & ~7));\n"
+             "            const ushort8 v0 = rr[0], v1 = rr[1];\n";
+        for (int k = 0; k < 16; k++) appendf(s, "            r%d = v%d.s%d;\n", k, k / 8, k % 8);
+        for (int c = 0; c < chunks; c++) appendf(s, "            const ushort8 c%d = ar[%d];\n", c, c);
+        const int nx = 8 * chunks;
+        for (int k = 0; k < nx - 1; k++)
+            appendf(s, "            const int y%d = m1 ? c%d.s%d : c%d.s%d;\n", k, (k + 1) / 8, (k + 1) % 8, k / 8, k % 8);
+        for (int k = 0; k < nx - 3; k++) appendf(s, "            const int z%d = m2 ? y%d : y%d;\n", k, k + 2, k);
+        for (int k = 0; k < n; k++) appendf(s, "            b%d = m4 ? z%d : z%d;\n", k, k + 4, k);
+    } else {
+        s += "        if (inside && vec) {\n"
+             "            __global const ushort8* rr = (__global const ushort8*)(R + (y0 + py) * w + x0);\n"
+             "            __global const ushort* ar = A + (ay + py) * w + ax;\n"
+             "            const ushort8 v0 = rr[0], v1 = rr[1];\n";
+        for (int k = 0; k < 16; k++) appendf(s, "            r%d = v%d.s%d;\n", k, k / 8, k % 8);
+        for (int k = 0; k < n; k++) appendf(s, "            b%d = ar[%d];\n", k, k);
+    }
+    s += "        } else if (inside) {\n"
+         "            __global const ushort* rr = R + (y0 + py) * w + x0;\n"
+         "            __global const ushort* ar = A + (ay + py) * w + ax;\n";
+    for (int k = 0; k < 16; k++) appendf(s, "            r%d = rr[%d];\n", k, k);
+    for (int k = 0; k < n; k++) appendf(s, "            b%d = ar[%d];\n", k, k);
+    s += "        } else {\n"
+         "            __global const ushort* rr = R + clamp(y0 + py, 0, h - 1) * w;\n"
+         "            __global const ushort* ar = A + clamp(ay + py, 0, h - 1) * w;\n";
+    for (int k = 0; k < 16; k++) appendf(s, "            r%d = rr[clamp(x0 + %d, 0, w - 1)];\n", k, k);
+    for (int k = 0; k < n; k++) appendf(s, "            b%d = ar[clamp(ax + %d, 0, w - 1)];\n", k, k);
+    s += "        }\n";
+}
+
+// The shift of the alternate's row within its first aligned chunk, for emit_rows.
+void emit_shift(std::string& s) {
+    s += "    const bool m1 = ax & 1, m2 = ax & 2, m4 = ax & 4;\n";
+}
+
+// Adds one row's terms for the shifts 0 .. n - 1 of the alternate row to s0 .. s<n-1>: |d| (uint
+// sums: at most 256 x 65535) or d^2 (ulong sums).
+void emit_sums(std::string& s, int n, bool l1) {
+    for (int q = 0; q < n; q++) {
+        if (l1) {
+            appendf(s, "        s%d += ", q);
+            for (int k = 0; k < 16; k++) appendf(s, "abs(r%d - b%d)%s", k, k + q, k < 15 ? " + " : ";\n");
+        } else {
+            for (int k = 0; k < 16; k++)
+                appendf(s, "        { const uint a_ = abs(r%d - b%d); s%d += mul24(a_, a_); }\n", k, k + q, q);
+        }
+    }
+}
+
+// The first half of merge.cpp's align_level(), as align_cand_l1 or align_cand_l2: work item
+// (i, j, 3z + k) measures candidate k of tile (i, j) of frame z, from the coarser level's offsets
+// (the nearest coarse tile and its next neighbours in x and y, scaled by f), into cbest and cdist
+// [k][z][j][i]. At the coarsest level (cnx = 0) the only candidate is (0, 0). A repeated candidate
+// gets ULONG_MAX: it has its first copy's distance, so it can't win (strict <) either way.
+std::string cand_source(bool l1) {
+    std::string s;
+    appendf(s, "__kernel void align_cand_%s(__global const ushort* grey, int w, int h, int ref, int vec,\n"
+               "        __global const short2* coarse, int cnx, int cny, int f, int nx, int ny, int count,\n"
+               "        __global short2* cbest, __global ulong* cdist) {\n", l1 ? "l1" : "l2");
+    s += "    const int i = get_global_id(0), j = get_global_id(1), z = get_global_id(2) / 3, k = get_global_id(2) % 3;\n"
+         "    const size_t plane = (size_t)count * ny * nx, t = ((size_t)z * ny + j) * nx + i, o = k * plane + t;\n"
+         "    if (i >= nx || z == ref) return;\n"
+         "    short2 c = (short2)(0, 0);\n"
+         "    bool repeat = k > 0;\n"
+         "    if (cnx > 0) {\n"
+         "        // merge.cpp's lroundf(i * 8 / f / 8) and cx >= ci * 8 in integers: exact for f = 2 and\n"
+         "        // 4, where its float division is exact too.\n"
+         "        const int ci = clamp((2 * i + f) / (2 * f), 0, cnx - 1), cj = clamp((2 * j + f) / (2 * f), 0, cny - 1);\n"
+         "        const int ni = clamp(i >= ci * f ? ci + 1 : ci - 1, 0, cnx - 1);\n"
+         "        const int nj = clamp(j >= cj * f ? cj + 1 : cj - 1, 0, cny - 1);\n"
+         "        __global const short2* C = coarse + (size_t)z * cnx * cny;\n"
+         "        const short2 c0 = C[cj * cnx + ci] * (short)f, c1 = C[cj * cnx + ni] * (short)f;\n"
+         "        const short2 c2 = C[nj * cnx + ci] * (short)f;\n"
+         "        c = k == 0 ? c0 : k == 1 ? c1 : c2;\n"
+         "        repeat = (k == 1 && all(c1 == c0)) || (k == 2 && (all(c2 == c0) || all(c2 == c1)));\n"
+         "    }\n"
+         "    cbest[o] = c;\n"
+         "    if (repeat) {\n"
+         "        cdist[o] = ULONG_MAX;\n"
+         "        return;\n"
+         "    }\n"
+         "    __global const ushort* R = grey + (size_t)ref * w * h;\n"
+         "    __global const ushort* A = grey + (size_t)z * w * h;\n"
+         "    const int x0 = i * 8 - 8, y0 = j * 8 - 8, ax = x0 + c.x, ay = y0 + c.y;\n"
+         "    const bool inside = x0 >= 0 && y0 >= 0 && x0 + 16 <= w && y0 + 16 <= h && ax >= 0 && ay >= 0\n"
+         "                        && ax + 16 <= w && ay + 16 <= h;\n";
+    emit_shift(s);
+    appendf(s, "    %s s0 = 0;\n", l1 ? "uint" : "ulong");
+    s += "    #pragma unroll 1\n"
+         "    for (int py = 0; py < 16; py++) {\n";
+    emit_rows(s, 16, true);
+    emit_sums(s, 1, l1);
+    s += "    }\n"
+         "    cdist[o] = s0;\n"
+         "}\n";
+    return s;
+}
+
+// The search of merge.cpp's align_level(), +-r around each tile's best candidate, as
+// align_search_l1_r<r> or align_search_l2_r<r>. Work item (i, j * (2r + 1) + qy, z) sums the
+// 2r + 1 positions of search row qy for tile (i, j) of frame z: a wave's lanes are neighbouring
+// tiles of one tile row, so their loads share cache lines. Writes the row's lowest distance, the
+// first among equals and skipping the centre (the candidate itself), as (d << 8) | qx to
+// rows[qy][z][j][i]; align_pick takes the lowest of the rows.
+std::string search_source(int r, bool l1) {
+    const int side = 2 * r + 1;
+    std::string s;
+    appendf(s, "__kernel __attribute__((reqd_work_group_size(64, 1, 1)))\n"
+               "void align_search_%s_r%d(__global const ushort* grey, int w, int h, int ref, int vec,\n"
+               "        __global const short2* cbest, __global const ulong* cdist, int nx, int ny, int count,\n"
+               "        __global ulong* rows) {\n",
+            l1 ? "l1" : "l2", r);
+    appendf(s, "    const int i = get_global_id(0), j = get_global_id(1) / %d, qy = get_global_id(1) %% %d;\n", side, side);
+    s += "    const int z = get_global_id(2);\n"
+         "    if (i >= nx || z == ref) return;\n"
+         "    const size_t plane = (size_t)count * ny * nx, t = ((size_t)z * ny + j) * nx + i;\n"
+         "    __global const ushort* R = grey + (size_t)ref * w * h;\n"
+         "    __global const ushort* A = grey + (size_t)z * w * h;\n"
+         "    short2 c;\n"
+         "    ulong cd;\n"
+         "    best_cand(cbest, cdist, t, plane, &c, &cd);\n"
+         "    const int x0 = i * 8 - 8, y0 = j * 8 - 8;\n";
+    appendf(s, "    const int ax = x0 + c.x - %d, ay = y0 + c.y + qy - %d;\n", r, r);
+    appendf(s, "    const bool inside = x0 >= 0 && y0 >= 0 && x0 + 16 <= w && y0 + 16 <= h && ax >= 0 && ay >= 0\n"
+               "                        && ax + %d <= w && ay + 16 <= h;\n", 16 + 2 * r);
+    for (int q = 0; q < side; q++) appendf(s, "    %s s%d = 0;\n", l1 ? "uint" : "ulong", q);
+    s += "    #pragma unroll 1\n"
+         "    for (int py = 0; py < 16; py++) {\n";
+    emit_rows(s, 16 + 2 * r, false);
+    emit_sums(s, side, l1);
+    s += "    }\n"
+         "    ulong my_d = ULONG_MAX;\n"
+         "    uint my_q = 0;\n";
+    for (int q = 0; q < side; q++) {
+        if (q == r)
+            appendf(s, "    if (qy != %d && s%d < my_d) { my_d = s%d; my_q = %d; }\n", r, q, q, q);
+        else
+            appendf(s, "    if (s%d < my_d) { my_d = s%d; my_q = %d; }\n", q, q, q);
+    }
+    s += "    rows[qy * plane + t] = (my_d << 8) | my_q;\n}\n";
+    return s;
+}
+
 constexpr int kGroup = 128;   // work-group size of merge_tiles
 constexpr int kStatSlots = 4; // sub-group slots per tile and frame in rej
 
-// One built variant of the merge kernel.
-struct Kernel {
+// A program, built once on first use, and its kernels.
+struct Program {
     cl_program prog = nullptr;
-    cl_kernel k = nullptr;
-    std::string error;
-    std::string info;
+    std::vector<std::pair<std::string, cl_kernel>> kernels;
+    std::string error, info;
     double build_ms = 0;
     bool built = false, reported = false;
+    cl_kernel get(const char* name) const {
+        for (const auto& k : kernels) {
+            if (k.first == name) return k.second;
+        }
+        return nullptr;
+    }
 };
 
 // The OpenCL state, made on first use and kept for the life of the process. A low-priority
@@ -243,11 +537,48 @@ struct Gpu {
     cl_context ctx = nullptr;
     cl_command_queue q = nullptr;
     std::string error;
-    Kernel plain, stats;
+    Program merge_plain, merge_stats, align;
 };
 
 std::mutex g_mutex;
 Gpu* g_gpu = nullptr;
+
+// Releases what one merge created, whichever way it returns.
+struct Scope {
+    const ClApi* cl;
+    cl_command_queue q;
+    std::vector<cl_mem> mems;
+    std::vector<cl_event> events;
+    ~Scope() {
+        cl->Finish(q);
+        for (cl_event e : events) cl->ReleaseEvent(e);
+        for (cl_mem m : mems) cl->ReleaseMemObject(m);
+    }
+    cl_mem add(cl_mem m) {
+        if (m) mems.push_back(m);
+        return m;
+    }
+    void release(cl_mem m) {
+        for (size_t i = 0; i < mems.size(); i++) {
+            if (mems[i] == m) {
+                cl->ReleaseMemObject(m);
+                mems.erase(mems.begin() + i);
+                return;
+            }
+        }
+    }
+    // Summed device time of the events from index first on.
+    double kernel_ms(size_t first) const {
+        double ms = 0;
+        for (size_t i = first; i < events.size(); i++) {
+            cl_ulong s = 0, f = 0;
+            cl->GetEventProfilingInfo(events[i], CL_PROFILING_COMMAND_START, sizeof s, &s, nullptr);
+            cl->GetEventProfilingInfo(events[i], CL_PROFILING_COMMAND_END, sizeof f, &f, nullptr);
+            ms += (f - s) / 1e6;
+        }
+        return ms;
+    }
+};
 
 Gpu* gpu_locked() {
     if (g_gpu) return g_gpu;
@@ -276,122 +607,166 @@ Gpu* gpu_locked() {
     return g;
 }
 
-// Builds the kernel once (with LUMEN_STATS for the statistics variant); null with the reason in
-// kn->error on failure.
-cl_kernel kernel_locked(Gpu* g, bool stats) {
-    Kernel* kn = stats ? &g->stats : &g->plain;
-    if (kn->built) return kn->k;
-    kn->built = true;
+// Builds pr once from src with opts and creates the named kernels, each needing at least
+// min_group[k] work items per group; false with the reason in pr->error.
+bool build_locked(Gpu* g, Program* pr, const char* label, const std::string& src, const char* opts,
+                  const std::vector<std::pair<const char*, size_t>>& names) {
+    if (pr->built) return pr->error.empty();
+    pr->built = true;
     const ClApi* cl = g->cl;
     double t0 = now_ms();
-    std::string src = kernel_source();
     const char* srcp = src.c_str();
     cl_int e = 0;
-    kn->prog = cl->CreateProgramWithSource(g->ctx, 1, &srcp, nullptr, &e);
-    if (!kn->prog) {
-        kn->error = "clCreateProgramWithSource failed: " + std::to_string(e);
-        return nullptr;
+    pr->prog = cl->CreateProgramWithSource(g->ctx, 1, &srcp, nullptr, &e);
+    if (!pr->prog) {
+        pr->error = "clCreateProgramWithSource failed: " + std::to_string(e);
+        return false;
     }
-    e = cl->BuildProgram(kn->prog, 1, &g->dev, stats ? "-cl-std=CL2.0 -DLUMEN_STATS" : "-cl-std=CL2.0", nullptr,
-                         nullptr);
+    e = cl->BuildProgram(pr->prog, 1, &g->dev, opts, nullptr, nullptr);
     if (e != CL_SUCCESS) {
         size_t n = 0;
-        cl->GetProgramBuildInfo(kn->prog, g->dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &n);
+        cl->GetProgramBuildInfo(pr->prog, g->dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &n);
         std::string log(n, '\0');
-        if (n) cl->GetProgramBuildInfo(kn->prog, g->dev, CL_PROGRAM_BUILD_LOG, n, &log[0], nullptr);
+        if (n) cl->GetProgramBuildInfo(pr->prog, g->dev, CL_PROGRAM_BUILD_LOG, n, &log[0], nullptr);
         if (log.size() > 1500) log.resize(1500);
-        kn->error = "merge kernel build failed (" + std::to_string(e) + "): " + log.c_str();
-        return nullptr;
-    }
-    kn->k = cl->CreateKernel(kn->prog, "merge_tiles", &e);
-    if (!kn->k) {
-        kn->error = "clCreateKernel failed: " + std::to_string(e);
-        return nullptr;
-    }
-    kn->build_ms = now_ms() - t0;
-    cl_ulong priv = 0, local = 0;
-    size_t wg = 0;
-    cl->GetKernelWorkGroupInfo(kn->k, g->dev, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof priv, &priv, nullptr);
-    cl->GetKernelWorkGroupInfo(kn->k, g->dev, CL_KERNEL_LOCAL_MEM_SIZE, sizeof local, &local, nullptr);
-    cl->GetKernelWorkGroupInfo(kn->k, g->dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof wg, &wg, nullptr);
-    appendf(kn->info, "%sprivate %llu B, local %llu B, max work group %zu", stats ? "with statistics, " : "",
-            static_cast<unsigned long long>(priv), static_cast<unsigned long long>(local), wg);
-    if (wg < static_cast<size_t>(kGroup)) {
-        kn->error = "merge kernel allows only " + std::to_string(wg) + " work items per group";
-        kn->k = nullptr;
-    }
-    return kn->k;
-}
-
-// Releases what one merge created, whichever way it returns.
-struct Scope {
-    const ClApi* cl;
-    cl_command_queue q;
-    std::vector<cl_mem> mems;
-    std::vector<cl_event> events;
-    ~Scope() {
-        cl->Finish(q);
-        for (cl_event e : events) cl->ReleaseEvent(e);
-        for (cl_mem m : mems) cl->ReleaseMemObject(m);
-    }
-    cl_mem add(cl_mem m) {
-        if (m) mems.push_back(m);
-        return m;
-    }
-};
-
-}  // namespace
-
-bool merge_gpu_warmup(std::string* info) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    Gpu* g = gpu_locked();
-    if (!g->q) {
-        *info = g->error;
+        pr->error = std::string(label) + " build failed (" + std::to_string(e) + "): " + log.c_str();
         return false;
     }
-    if (!kernel_locked(g, false)) {
-        *info = g->plain.error;
-        return false;
+    for (const auto& nm : names) {
+        cl_kernel k = cl->CreateKernel(pr->prog, nm.first, &e);
+        if (!k) {
+            pr->error = std::string("clCreateKernel ") + nm.first + " failed: " + std::to_string(e);
+            return false;
+        }
+        size_t wg = 0;
+        cl->GetKernelWorkGroupInfo(k, g->dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof wg, &wg, nullptr);
+        if (wg < nm.second) {
+            pr->error = std::string(nm.first) + " allows only " + std::to_string(wg) + " work items per group";
+            return false;
+        }
+        pr->kernels.emplace_back(nm.first, k);
     }
-    char buf[256];
-    snprintf(buf, sizeof buf, "merge kernel built in %.0f ms (%s)", g->plain.build_ms, g->plain.info.c_str());
-    *info = buf;
-    g->plain.reported = true;   // the build time is not part of a merge any more
+    pr->build_ms = now_ms() - t0;
+    appendf(pr->info, "%s %.0f ms (", label, pr->build_ms);
+    for (size_t i = 0; i < pr->kernels.size(); i++) {
+        cl_ulong priv = 0, local = 0;
+        cl->GetKernelWorkGroupInfo(pr->kernels[i].second, g->dev, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof priv, &priv, nullptr);
+        cl->GetKernelWorkGroupInfo(pr->kernels[i].second, g->dev, CL_KERNEL_LOCAL_MEM_SIZE, sizeof local, &local, nullptr);
+        appendf(pr->info, "%s%s: private %llu B, local %llu B", i ? ", " : "", pr->kernels[i].first.c_str(),
+                static_cast<unsigned long long>(priv), static_cast<unsigned long long>(local));
+    }
+    pr->info += ")";
     return true;
 }
 
-bool merge_tiles_gpu(int width, int height, const MergeInput* frames, int count, int ref,
-                     const int16_t* offsets, int nx, int ny, const MergeParams& p, float* out,
-                     MergeStats* stats, std::string* err) {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    Gpu* g = gpu_locked();
-    if (!g->q) {
-        *err = g->error;
-        return false;
+cl_kernel merge_kernel_locked(Gpu* g, bool stats, std::string* err) {
+    Program* pr = stats ? &g->merge_stats : &g->merge_plain;
+    if (!build_locked(g, pr, stats ? "merge+stats" : "merge", kernel_source(),
+                      stats ? "-cl-std=CL2.0 -DLUMEN_STATS" : "-cl-std=CL2.0", {{"merge_tiles", kGroup}})) {
+        *err = pr->error;
+        return nullptr;
     }
-    cl_kernel k = kernel_locked(g, p.stats);
-    Kernel& kn = p.stats ? g->stats : g->plain;
-    if (!k) {
-        *err = kn.error;
-        return false;
-    }
-    if (!kn.reported) {
-        stats->gpu_build_ms = kn.build_ms;
-        stats->gpu_info = kn.info;
-        kn.reported = true;
-    }
+    return pr->get("merge_tiles");
+}
+
+// mul24(a, a) for 0 <= a <= 65535 as the L2 distances use it, against the exact square; false
+// with the reason in *err if any differ.
+bool check_mul24_locked(Gpu* g, cl_kernel k, std::string* err) {
     const ClApi* cl = g->cl;
-    double t0 = now_ms();
+    std::vector<cl_uint> in;
+    for (cl_uint a : {0u, 1u, 255u, 256u, 4095u, 4096u, 46340u, 46341u, 50000u, 65534u, 65535u}) in.push_back(a);
+    for (cl_uint a = 7; a < 65536; a += 4099) in.push_back(a);
+    std::vector<cl_uint> out(in.size());
+    cl_int e = 0;
+    Scope sc{cl, g->q, {}, {}};
+    cl_mem din = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, in.size() * 4, in.data(), &e));
+    cl_mem dout = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_WRITE_ONLY, out.size() * 4, nullptr, &e));
+    size_t n = in.size();
+    if (!din || !dout || cl->SetKernelArg(k, 0, sizeof din, &din) != CL_SUCCESS
+        || cl->SetKernelArg(k, 1, sizeof dout, &dout) != CL_SUCCESS
+        || (e = cl->EnqueueNDRangeKernel(g->q, k, 1, nullptr, &n, nullptr, 0, nullptr, nullptr)) != CL_SUCCESS
+        || (e = cl->EnqueueReadBuffer(g->q, dout, CL_TRUE, 0, n * 4, out.data(), 0, nullptr, nullptr)) != CL_SUCCESS) {
+        *err = "mul24 check failed to run: " + std::to_string(e);
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (out[i] != in[i] * in[i]) {
+            *err = "mul24(" + std::to_string(in[i]) + ") gives " + std::to_string(out[i]) + " on this GPU";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool align_program_locked(Gpu* g, std::string* err) {
+    Program* pr = &g->align;
+    const bool first = !pr->built;
+    if (!build_locked(g, pr, "align",
+                      kAlignSource + cand_source(true) + cand_source(false) + search_source(2, true)
+                          + search_source(4, false),
+                      "-cl-std=CL2.0",
+                      {{"align_search_l1_r2", 64}, {"align_search_l2_r4", 64}, {"align_cand_l1", 1},
+                       {"align_cand_l2", 1}, {"align_pick", 1}, {"unpack_grey", 1}, {"down", 1}, {"sharpness", 256},
+                       {"check_mul24", 1}})) {
+        *err = pr->error;
+        return false;
+    }
+    if (first && !check_mul24_locked(g, pr->get("check_mul24"), &pr->error)) {
+        *err = pr->error;
+        return false;
+    }
+    if (!pr->error.empty()) {
+        *err = pr->error;
+        return false;
+    }
+    return true;
+}
+
+// Build times not yet reported, into stats (once per program).
+void report_builds(Gpu* g, MergeStats* stats) {
+    for (Program* pr : {&g->merge_plain, &g->merge_stats, &g->align}) {
+        if (!pr->built || !pr->error.empty() || pr->reported) continue;
+        pr->reported = true;
+        stats->gpu_build_ms += pr->build_ms;
+        if (!stats->gpu_info.empty()) stats->gpu_info += "; ";
+        stats->gpu_info += pr->info;
+    }
+}
+
+
+// Copies count blocks of bytes each into a new host-visible buffer through a mapping, one thread
+// per block: ~50 ms for 8 x 24 MB against ~65-460 ms for clEnqueueWriteBuffer. The mapping is
+// uncached for CPU reads (~1.4 GB/s), so nothing reads it back.
+cl_mem upload_locked(Gpu* g, Scope& sc, const void* const* src, int count, size_t bytes, cl_int* e) {
+    const ClApi* cl = g->cl;
+    cl_mem m = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR, count * bytes, nullptr, e));
+    if (!m) return nullptr;
+    uint8_t* mapped = static_cast<uint8_t*>(
+        cl->EnqueueMapBuffer(g->q, m, CL_TRUE, CL_MAP_WRITE_INVALIDATE_REGION, 0, count * bytes, 0, nullptr, nullptr, e));
+    if (!mapped) return nullptr;
+    std::vector<std::thread> copies;
+    for (int z = 0; z < count; z++) {
+        copies.emplace_back([=] { memcpy(mapped + z * bytes, src[z], bytes); });
+    }
+    for (auto& t : copies) t.join();
+    if ((*e = cl->EnqueueUnmapMemObject(g->q, m, mapped, 0, nullptr, nullptr)) != CL_SUCCESS) return nullptr;
+    return m;
+}
+
+// The merge kernels on frames already on the GPU (count frames of width x height u16) with tile
+// offsets doffs (count x ny x nx short2), into out; the shared second half of both entry points.
+bool merge_on_gpu_locked(Gpu* g, Scope& sc, cl_kernel k, cl_mem dframes, cl_mem doffs, int width, int height,
+                         const MergeInput* frames, int count, int ref, int nx, int ny, const MergeParams& p,
+                         float* out, MergeStats* stats, std::string* err) {
+    const ClApi* cl = g->cl;
     const size_t npx = static_cast<size_t>(width) * height;
     const size_t ntiles = static_cast<size_t>(nx) * ny;
     const size_t nrej = p.stats ? count * ntiles * kStatSlots + 1 : 1;
-    Scope sc{cl, g->q, {}, {}};
     cl_int e = 0;
     auto fail = [&](const char* what) {
         *err = std::string(what) + " failed: " + std::to_string(e);
         return false;
     };
-
     // Per-frame black level and exposure scale; the noise model as in merge.cpp.
     std::vector<float> fpar(static_cast<size_t>(count) * 8, 0.f);
     for (int z = 0; z < count; z++) {
@@ -408,39 +783,16 @@ bool merge_tiles_gpu(int width, int height, const MergeInput* frames, int count,
         npar[pl] = static_cast<float>(c * p.noise_s[pl] * range);
         npar[4 + pl] = static_cast<float>(c * p.noise_o[pl] * range * range);
     }
-
-    // Frames go into a host-visible buffer through a mapping, one copy thread per frame: ~50 ms for
-    // 8 x 24 MB against ~65-110 ms for clEnqueueWriteBuffer. The mapping is uncached for CPU reads
-    // (~1.4 GB/s), so nothing reads it back.
-    cl_mem dframes = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR, count * npx * 2,
-                                             nullptr, &e));
-    if (!dframes) return fail("frame buffer");
-    uint8_t* mapped = static_cast<uint8_t*>(cl->EnqueueMapBuffer(g->q, dframes, CL_TRUE, CL_MAP_WRITE_INVALIDATE_REGION,
-                                                                 0, count * npx * 2, 0, nullptr, nullptr, &e));
-    if (!mapped) return fail("frame buffer map");
-    {
-        std::vector<std::thread> copies;
-        for (int z = 0; z < count; z++) {
-            copies.emplace_back([&, z] { memcpy(mapped + z * npx * 2, frames[z].raw, npx * 2); });
-        }
-        for (auto& t : copies) t.join();
-    }
-    if ((e = cl->EnqueueUnmapMemObject(g->q, dframes, mapped, 0, nullptr, nullptr)) != CL_SUCCESS)
-        return fail("frame buffer unmap");
     cl_mem dfpar = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, fpar.size() * 4,
                                            fpar.data(), &e));
     cl_mem dnpar = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof npar, npar, &e));
-    cl_mem doffs = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, count * ntiles * 4,
-                                           const_cast<int16_t*>(offsets), &e));
     cl_mem dout = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, npx * 4, nullptr, &e));
     cl_mem drej = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, nrej * 4, nullptr, &e));
-    if (!dfpar || !dnpar || !doffs || !dout || !drej) return fail("buffer");
+    if (!dfpar || !dnpar || !dout || !drej) return fail("buffer");
     const float zero = 0;
     if ((e = cl->EnqueueFillBuffer(g->q, dout, &zero, sizeof zero, 0, npx * 4, 0, nullptr, nullptr)) != CL_SUCCESS
         || (e = cl->EnqueueFillBuffer(g->q, drej, &zero, sizeof zero, 0, nrej * 4, 0, nullptr, nullptr)) != CL_SUCCESS)
         return fail("clEnqueueFillBuffer");
-    if ((e = cl->Finish(g->q)) != CL_SUCCESS) return fail("upload");
-    double t1 = now_ms();
 
     int a = 0;
     cl->SetKernelArg(k, a++, sizeof dframes, &dframes);
@@ -456,6 +808,8 @@ bool merge_tiles_gpu(int width, int height, const MergeInput* frames, int count,
     const int parity_arg = a;
     cl->SetKernelArg(k, parity_arg + 2, sizeof dout, &dout);
     cl->SetKernelArg(k, parity_arg + 3, sizeof drej, &drej);
+    const size_t first_event = sc.events.size();
+    double t0 = now_ms();
     for (int pj = 0; pj < 2; pj++) {
         for (int pi = 0; pi < 2; pi++) {
             cl->SetKernelArg(k, parity_arg, sizeof pi, &pi);
@@ -469,14 +823,8 @@ bool merge_tiles_gpu(int width, int height, const MergeInput* frames, int count,
         }
     }
     if ((e = cl->Finish(g->q)) != CL_SUCCESS) return fail("merge kernel run");
-    double t2 = now_ms();
-    double kernel_ms = 0;
-    for (cl_event ev : sc.events) {
-        cl_ulong s = 0, f = 0;
-        cl->GetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof s, &s, nullptr);
-        cl->GetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, sizeof f, &f, nullptr);
-        kernel_ms += (f - s) / 1e6;
-    }
+    double t1 = now_ms();
+    double kernel_ms = sc.kernel_ms(first_event);
 
     if ((e = cl->EnqueueReadBuffer(g->q, dout, CL_TRUE, 0, npx * 4, out, 0, nullptr, nullptr)) != CL_SUCCESS)
         return fail("result read");
@@ -500,10 +848,325 @@ bool merge_tiles_gpu(int width, int height, const MergeInput* frames, int count,
         }
     }
     stats->rejected = std::move(rejected);
+    stats->gpu_kernel_ms = kernel_ms > 0 ? kernel_ms : t1 - t0;
+    stats->gpu_read_ms = now_ms() - t1;
+    return true;
+}
+
+int tiles_for(int n) { return (n + 7) / 8 + 1; }   // as in merge.cpp: 16x16 tiles at a stride of 8
+
+}  // namespace
+
+bool merge_gpu_warmup(std::string* info) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    Gpu* g = gpu_locked();
+    if (!g->q) {
+        *info = g->error;
+        return false;
+    }
+    if (!merge_kernel_locked(g, false, info) || !align_program_locked(g, info)) return false;
+    *info = "built " + g->merge_plain.info + "; " + g->align.info;
+    g->merge_plain.reported = g->align.reported = true;   // not part of a merge's time any more
+    return true;
+}
+
+bool merge_tiles_gpu(int width, int height, const MergeInput* frames, int count, int ref,
+                     const int16_t* offsets, int nx, int ny, const MergeParams& p, float* out,
+                     MergeStats* stats, std::string* err) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    Gpu* g = gpu_locked();
+    if (!g->q) {
+        *err = g->error;
+        return false;
+    }
+    cl_kernel k = merge_kernel_locked(g, p.stats, err);
+    if (!k) return false;
+    report_builds(g, stats);
+    const ClApi* cl = g->cl;
+    double t0 = now_ms();
+    const size_t npx = static_cast<size_t>(width) * height;
+    Scope sc{cl, g->q, {}, {}};
+    cl_int e = 0;
+    std::vector<const void*> src(count);
+    for (int z = 0; z < count; z++) src[z] = frames[z].raw;
+    cl_mem dframes = upload_locked(g, sc, src.data(), count, npx * 2, &e);
+    cl_mem doffs = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                           static_cast<size_t>(count) * nx * ny * 4, const_cast<int16_t*>(offsets), &e));
+    if (!dframes || !doffs || (e = cl->Finish(g->q)) != CL_SUCCESS) {
+        *err = "frame upload failed: " + std::to_string(e);
+        return false;
+    }
+    stats->gpu_upload_ms = now_ms() - t0;
+    return merge_on_gpu_locked(g, sc, k, dframes, doffs, width, height, frames, count, ref, nx, ny, p, out, stats, err);
+}
+
+bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count, const MergeParams& p, float* out,
+                      MergeStats* stats, std::string* err) {
+    const int width = pf.width, height = pf.height;
+    if (width < 64 || height < 64 || width % 4 || height % 2 || count < 1
+        || static_cast<int>(pf.data.size()) != count || pf.row_stride < (pf.raw10 ? width * 5 / 4 : width * 2)
+        || (!pf.raw10 && pf.row_stride % 2)) {
+        *err = "unsupported frame layout";
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    Gpu* g = gpu_locked();
+    if (!g->q) {
+        *err = g->error;
+        return false;
+    }
+    cl_kernel kmerge = merge_kernel_locked(g, p.stats, err);
+    if (!kmerge || !align_program_locked(g, err)) return false;
+    report_builds(g, stats);
+    const ClApi* cl = g->cl;
+    cl_kernel kunpack = g->align.get("unpack_grey"), kdown = g->align.get("down");
+    cl_kernel ksharp = g->align.get("sharpness");
+    cl_kernel kcand1 = g->align.get("align_cand_l1"), kcand2 = g->align.get("align_cand_l2");
+    cl_kernel ksearch0 = g->align.get("align_search_l1_r2"), ksearch = g->align.get("align_search_l2_r4");
+    cl_kernel kpick = g->align.get("align_pick");
+    Scope sc{cl, g->q, {}, {}};
+    cl_int e = 0;
+    auto fail = [&](const char* what) {
+        *err = std::string(what) + " failed: " + std::to_string(e);
+        return false;
+    };
+    MergeStats st = *stats;
+
+    // kRadius and the L1 / L2 choice must match the search kernels built (align_program_locked).
+    const int kLevels = 4, kFactor[kLevels] = {1, 2, 4, 4}, kRadius[kLevels] = {2, 4, 4, 4};
+    int lw[kLevels], lh[kLevels];
+    lw[0] = width / 2;
+    lh[0] = height / 2;
+    for (int l = 1; l < kLevels; l++) {
+        lw[l] = lw[l - 1] / kFactor[l];
+        lh[l] = lh[l - 1] / kFactor[l];
+    }
+    const size_t npx = static_cast<size_t>(width) * height;
+
+    // 1. Packed frames into one host-visible buffer.
+    double t0 = now_ms();
+    const size_t frame_bytes = static_cast<size_t>(pf.row_stride) * height;
+    std::vector<const void*> src(pf.data.begin(), pf.data.end());
+    cl_mem dpacked = upload_locked(g, sc, src.data(), count, frame_bytes, &e);
+    if (!dpacked || (e = cl->Finish(g->q)) != CL_SUCCESS) return fail("frame upload");
+    double t1 = now_ms();
+    st.gpu_upload_ms = t1 - t0;
+
+    // 2. Unpack and the grey pyramid: level 0 is the 2x2-binned frame, then factors 2, 4, 4. The
+    // driver allocates buffers up front: ~60-85 ms for these ~250 MB (no faster on a second thread
+    // during the upload, which then slows by as much).
+    cl_mem dframes = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, count * npx * 2, nullptr, &e));
+    cl_mem dgrey[kLevels];
+    for (int l = 0; l < kLevels; l++) {
+        dgrey[l] = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE,
+                                           static_cast<size_t>(count) * lw[l] * lh[l] * 2, nullptr, &e));
+        if (!dgrey[l]) return fail("grey buffer");
+    }
+    std::vector<float> gpar(static_cast<size_t>(count) * 2);
+    for (int z = 0; z < count; z++) {
+        gpar[2 * z] = meta[z].black[0] + meta[z].black[1] + meta[z].black[2] + meta[z].black[3];
+        gpar[2 * z + 1] = meta[z].scale;
+    }
+    cl_mem dgpar = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, gpar.size() * 4,
+                                           gpar.data(), &e));
+    if (!dframes || !dgpar) return fail("frame buffer");
+    {
+        cl_ulong fb = frame_bytes;
+        int rs = pf.row_stride, r10 = pf.raw10 ? 1 : 0;
+        int a = 0;
+        cl->SetKernelArg(kunpack, a++, sizeof dpacked, &dpacked);
+        cl->SetKernelArg(kunpack, a++, sizeof fb, &fb);
+        cl->SetKernelArg(kunpack, a++, sizeof rs, &rs);
+        cl->SetKernelArg(kunpack, a++, sizeof r10, &r10);
+        cl->SetKernelArg(kunpack, a++, sizeof width, &width);
+        cl->SetKernelArg(kunpack, a++, sizeof height, &height);
+        cl->SetKernelArg(kunpack, a++, sizeof dgpar, &dgpar);
+        cl->SetKernelArg(kunpack, a++, sizeof dframes, &dframes);
+        cl->SetKernelArg(kunpack, a++, sizeof dgrey[0], &dgrey[0]);
+        size_t gsz[3] = {static_cast<size_t>(width / 4), static_cast<size_t>(height / 2), static_cast<size_t>(count)};
+        cl_event ev = nullptr;
+        if ((e = cl->EnqueueNDRangeKernel(g->q, kunpack, 3, nullptr, gsz, nullptr, 0, nullptr, &ev)) != CL_SUCCESS)
+            return fail("unpack kernel");
+        sc.events.push_back(ev);
+    }
+    for (int l = 1; l < kLevels; l++) {
+        int a = 0, f = kFactor[l];
+        cl->SetKernelArg(kdown, a++, sizeof dgrey[l - 1], &dgrey[l - 1]);
+        cl->SetKernelArg(kdown, a++, sizeof lw[l - 1], &lw[l - 1]);
+        cl->SetKernelArg(kdown, a++, sizeof lh[l - 1], &lh[l - 1]);
+        cl->SetKernelArg(kdown, a++, sizeof dgrey[l], &dgrey[l]);
+        cl->SetKernelArg(kdown, a++, sizeof lw[l], &lw[l]);
+        cl->SetKernelArg(kdown, a++, sizeof lh[l], &lh[l]);
+        cl->SetKernelArg(kdown, a++, sizeof f, &f);
+        size_t gsz[3] = {static_cast<size_t>(lw[l]), static_cast<size_t>(lh[l]), static_cast<size_t>(count)};
+        cl_event ev = nullptr;
+        if ((e = cl->EnqueueNDRangeKernel(g->q, kdown, 3, nullptr, gsz, nullptr, 0, nullptr, &ev)) != CL_SUCCESS)
+            return fail("pyramid kernel");
+        sc.events.push_back(ev);
+    }
+
+    sc.release(dpacked);   // freed once the unpack has run (~10 ms, while the GPU works)
+    // 3. The reference: the sharpest of the newest 3 unless given, as in merge.cpp.
+    int ref = p.ref;
+    if (ref < 0 || ref >= count) {
+        const int z0 = std::max(0, count - 3), nz = count - z0;
+        const int w0 = lw[0], h0 = lh[0];
+        const int nxs = (w0 * 7 / 8 - w0 / 8 + 1) / 2, nys = (h0 * 7 / 8 - h0 / 8 + 1) / 2;
+        const size_t gx = (nxs + 15) / 16, gy = (nys + 15) / 16;
+        cl_mem dpart = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, gx * gy * nz * 8, nullptr, &e));
+        if (!dpart) return fail("sharpness buffer");
+        int a = 0;
+        cl->SetKernelArg(ksharp, a++, sizeof dgrey[0], &dgrey[0]);
+        cl->SetKernelArg(ksharp, a++, sizeof w0, &w0);
+        cl->SetKernelArg(ksharp, a++, sizeof h0, &h0);
+        cl->SetKernelArg(ksharp, a++, sizeof z0, &z0);
+        cl->SetKernelArg(ksharp, a++, sizeof dpart, &dpart);
+        size_t gsz[3] = {gx * 16, gy * 16, static_cast<size_t>(nz)}, lsz[3] = {16, 16, 1};
+        cl_event ev = nullptr;
+        if ((e = cl->EnqueueNDRangeKernel(g->q, ksharp, 3, nullptr, gsz, lsz, 0, nullptr, &ev)) != CL_SUCCESS)
+            return fail("sharpness kernel");
+        sc.events.push_back(ev);
+        std::vector<cl_ulong> part(gx * gy * nz);
+        if ((e = cl->EnqueueReadBuffer(g->q, dpart, CL_TRUE, 0, part.size() * 8, part.data(), 0, nullptr, nullptr))
+            != CL_SUCCESS)
+            return fail("sharpness read");
+        ref = count - 1;
+        cl_ulong best = 0;
+        bool any = false;
+        for (int k = 0; k < nz; k++) {
+            cl_ulong s = 0;
+            for (size_t t = 0; t < gx * gy; t++) s += part[k * gx * gy + t];
+            if (!any || s > best) {
+                best = s;
+                ref = z0 + k;
+                any = true;
+            }
+        }
+    }
+    st.ref = ref;
+    if ((e = cl->Finish(g->q)) != CL_SUCCESS) return fail("pyramid");
+    double t2 = now_ms();
+    st.gray_ms = t2 - t1;
+
+    // 4. Alignment, coarse to fine.
+    cl_mem dfield[kLevels];
+    int lnx[kLevels], lny[kLevels];
+    for (int l = 0; l < kLevels; l++) {
+        lnx[l] = tiles_for(lw[l]);
+        lny[l] = tiles_for(lh[l]);
+        dfield[l] = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, static_cast<size_t>(count) * lnx[l] * lny[l] * 4,
+                                            nullptr, &e));
+        if (!dfield[l]) return fail("field buffer");
+    }
+    // Each level's best candidates and their distances, and the search rows' results, sized for the
+    // largest level.
+    size_t max_tiles = 0, max_rows = 0;
+    for (int l = 0; l < kLevels; l++) {
+        const size_t n = static_cast<size_t>(count) * lnx[l] * lny[l];
+        max_tiles = std::max(max_tiles, n);
+        max_rows = std::max(max_rows, n * (2 * kRadius[l] + 1));
+    }
+    cl_mem dcbest = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, 3 * max_tiles * 4, nullptr, &e));
+    cl_mem dcdist = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, 3 * max_tiles * 8, nullptr, &e));
+    cl_mem drows = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, max_rows * 8, nullptr, &e));
+    if (!dcbest || !dcdist || !drows) return fail("candidate buffer");
+    const size_t align_first = sc.events.size();
+    for (int l = kLevels - 1; l >= 0; l--) {
+        const bool top = l == kLevels - 1;
+        cl_mem coarse = top ? nullptr : dfield[l + 1];
+        int cnx = top ? 0 : lnx[l + 1], cny = top ? 0 : lny[l + 1], f = top ? 1 : kFactor[l + 1];
+        int vec = lw[l] % 8 == 0 ? 1 : 0, radius = kRadius[l];
+        // Groups of 64 along a tile row (the runtime's own choice ran down columns, ~4x slower).
+        const size_t gx = static_cast<size_t>((lnx[l] + 63) / 64 * 64);
+        size_t tsz[3] = {gx, static_cast<size_t>(lny[l]), static_cast<size_t>(count)};
+        size_t csz[3] = {gx, tsz[1], 3 * tsz[2]}, lsz[3] = {64, 1, 1};
+        // L1 at the finest level, L2 above, as merge.cpp.
+        cl_kernel kcand = l == 0 ? kcand1 : kcand2;
+        int a = 0;
+        cl->SetKernelArg(kcand, a++, sizeof dgrey[l], &dgrey[l]);
+        cl->SetKernelArg(kcand, a++, sizeof lw[l], &lw[l]);
+        cl->SetKernelArg(kcand, a++, sizeof lh[l], &lh[l]);
+        cl->SetKernelArg(kcand, a++, sizeof ref, &ref);
+        cl->SetKernelArg(kcand, a++, sizeof vec, &vec);
+        cl->SetKernelArg(kcand, a++, sizeof coarse, &coarse);
+        cl->SetKernelArg(kcand, a++, sizeof cnx, &cnx);
+        cl->SetKernelArg(kcand, a++, sizeof cny, &cny);
+        cl->SetKernelArg(kcand, a++, sizeof f, &f);
+        cl->SetKernelArg(kcand, a++, sizeof lnx[l], &lnx[l]);
+        cl->SetKernelArg(kcand, a++, sizeof lny[l], &lny[l]);
+        cl->SetKernelArg(kcand, a++, sizeof count, &count);
+        cl->SetKernelArg(kcand, a++, sizeof dcbest, &dcbest);
+        cl->SetKernelArg(kcand, a++, sizeof dcdist, &dcdist);
+        cl_event ev = nullptr;
+        if ((e = cl->EnqueueNDRangeKernel(g->q, kcand, 3, nullptr, csz, lsz, 0, nullptr, &ev)) != CL_SUCCESS)
+            return fail("candidate kernel");
+        sc.events.push_back(ev);
+        // The search: L1 within +-2 at the finest level, L2 within +-4 above (kRadius).
+        cl_kernel ks = l == 0 ? ksearch0 : ksearch;
+        const int side = 2 * radius + 1;
+        a = 0;
+        cl->SetKernelArg(ks, a++, sizeof dgrey[l], &dgrey[l]);
+        cl->SetKernelArg(ks, a++, sizeof lw[l], &lw[l]);
+        cl->SetKernelArg(ks, a++, sizeof lh[l], &lh[l]);
+        cl->SetKernelArg(ks, a++, sizeof ref, &ref);
+        cl->SetKernelArg(ks, a++, sizeof vec, &vec);
+        cl->SetKernelArg(ks, a++, sizeof dcbest, &dcbest);
+        cl->SetKernelArg(ks, a++, sizeof dcdist, &dcdist);
+        cl->SetKernelArg(ks, a++, sizeof lnx[l], &lnx[l]);
+        cl->SetKernelArg(ks, a++, sizeof lny[l], &lny[l]);
+        cl->SetKernelArg(ks, a++, sizeof count, &count);
+        cl->SetKernelArg(ks, a++, sizeof drows, &drows);
+        size_t ssz[3] = {gx, static_cast<size_t>(lny[l]) * side, static_cast<size_t>(count)};
+        if ((e = cl->EnqueueNDRangeKernel(g->q, ks, 3, nullptr, ssz, lsz, 0, nullptr, &ev)) != CL_SUCCESS)
+            return fail("search kernel");
+        sc.events.push_back(ev);
+        a = 0;
+        cl->SetKernelArg(kpick, a++, sizeof ref, &ref);
+        cl->SetKernelArg(kpick, a++, sizeof radius, &radius);
+        cl->SetKernelArg(kpick, a++, sizeof dcbest, &dcbest);
+        cl->SetKernelArg(kpick, a++, sizeof dcdist, &dcdist);
+        cl->SetKernelArg(kpick, a++, sizeof drows, &drows);
+        cl->SetKernelArg(kpick, a++, sizeof lnx[l], &lnx[l]);
+        cl->SetKernelArg(kpick, a++, sizeof lny[l], &lny[l]);
+        cl->SetKernelArg(kpick, a++, sizeof count, &count);
+        cl->SetKernelArg(kpick, a++, sizeof dfield[l], &dfield[l]);
+        if ((e = cl->EnqueueNDRangeKernel(g->q, kpick, 3, nullptr, tsz, lsz, 0, nullptr, &ev)) != CL_SUCCESS)
+            return fail("pick kernel");
+        sc.events.push_back(ev);
+    }
+    // The finest field: per-frame mean shift, and the offsets themselves with p.stats.
+    const size_t ntiles = static_cast<size_t>(lnx[0]) * lny[0];
+    std::vector<int16_t> offs(count * ntiles * 2);
+    if ((e = cl->EnqueueReadBuffer(g->q, dfield[0], CL_TRUE, 0, offs.size() * 2, offs.data(), 0, nullptr, nullptr))
+        != CL_SUCCESS)
+        return fail("field read");
     double t3 = now_ms();
-    stats->gpu_upload_ms = t1 - t0;
-    stats->gpu_kernel_ms = kernel_ms > 0 ? kernel_ms : t2 - t1;
-    stats->gpu_read_ms = t3 - t2;
+    st.align_ms = t3 - t2;
+    st.gpu_align_ms = sc.kernel_ms(align_first);
+    st.mean_shift.assign(count, 0);
+    for (int z = 0; z < count; z++) {
+        if (z == ref) continue;
+        double sum = 0;
+        for (size_t t = 0; t < ntiles; t++) {
+            double dx = offs[(z * ntiles + t) * 2], dy = offs[(z * ntiles + t) * 2 + 1];
+            sum += sqrt(dx * dx + dy * dy);
+        }
+        st.mean_shift[z] = 2 * sum / ntiles;   // grey pixels are 2 raw pixels
+    }
+    if (p.stats) st.offsets = std::move(offs);
+    for (int l = 1; l < kLevels; l++) {
+        sc.release(dgrey[l]);
+        sc.release(dfield[l]);
+    }
+    sc.release(dgrey[0]);
+
+    // 5. The merge, on the frames and offsets already on the GPU.
+    if (!merge_on_gpu_locked(g, sc, kmerge, dframes, dfield[0], width, height, meta, count, ref, lnx[0], lny[0], p,
+                             out, &st, err))
+        return false;
+    st.merge_ms = now_ms() - t3;
+    st.gpu = st.gpu_align = true;
+    *stats = st;
     return true;
 }
 
