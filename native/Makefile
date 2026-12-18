@@ -1,6 +1,6 @@
 # Lumen native core (roadmap 3.1), built on the phone with Termux clang.
 #   make lib    liblumen.so + the bundled libc++_shared.so into $(LIBDIR), checked by check-elf.sh
-#   make cli    lumen-cli (a Termux program on the same sources) at $(CLI)
+#   make cli    lumen-cli (a Termux program on the same sources plus the burst tools) at $(CLI)
 # build.sh runs `make lib` with LIBDIR inside build/. /storage is mounted noexec, so lumen-cli
 # goes to Termux's TMPDIR by default.
 
@@ -13,7 +13,11 @@ CXX := clang++
 TARGET := --target=aarch64-linux-android33
 CXXFLAGS := $(TARGET) -std=c++17 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	-ffunction-sections -fdata-sections -Iinclude
-SRCS := src/core.cpp src/cl_loader.cpp src/pool.cpp
+SRCS := src/core.cpp src/cl_loader.cpp src/pool.cpp src/merge.cpp src/merge_cl.cpp src/merge_job.cpp src/dng.cpp src/lbf.cpp \
+	src/json.cpp
+# lumen-cli only: development renders (zlib for PNG, Termux's libz).
+CLI_SRCS := src/cli.cpp src/preview.cpp
+HDRS := include/lumen_core.h src/cl_loader.h src/lbf.h src/json.h src/preview.h src/merge.h src/merge_cl.h src/merge_job.h src/dng.h
 
 .PHONY: lib cli clean
 lib: $(LIBDIR)/liblumen.so $(LIBDIR)/libc++_shared.so
@@ -21,7 +25,7 @@ lib: $(LIBDIR)/liblumen.so $(LIBDIR)/libc++_shared.so
 
 # Termux clang always adds RUNPATH=$(PREFIX)/lib, which an app must not carry: patchelf drops it.
 # 16 KB segment alignment keeps the library loadable on 16 KB-page devices.
-$(LIBDIR)/liblumen.so: $(SRCS) src/jni.cpp include/lumen_core.h src/cl_loader.h
+$(LIBDIR)/liblumen.so: $(SRCS) src/jni.cpp $(HDRS)
 	mkdir -p $(LIBDIR)
 	$(CXX) $(CXXFLAGS) -fPIC -fvisibility=hidden -shared -o $@ $(SRCS) src/jni.cpp \
 		-Wl,-soname,liblumen.so -Wl,--no-undefined -Wl,--gc-sections -Wl,-z,max-page-size=16384 \
@@ -41,8 +45,8 @@ cli: $(CLI)
 $(CLI): $(CLI).bin
 	printf '#!$(PREFIX)/bin/sh\nLD_PRELOAD=$(PREFIX)/lib/libc++_shared.so LD_LIBRARY_PATH=/vendor/lib64 exec %s "$$@"\n' '$(CLI).bin' > $@
 	chmod 755 $@
-$(CLI).bin: $(SRCS) src/cli.cpp include/lumen_core.h src/cl_loader.h
-	$(CXX) $(CXXFLAGS) -fPIE -pie -o $@ $(SRCS) src/cli.cpp -ldl
+$(CLI).bin: $(SRCS) $(CLI_SRCS) $(HDRS)
+	$(CXX) $(CXXFLAGS) -fPIE -pie -o $@ $(SRCS) $(CLI_SRCS) -ldl -lz
 
 clean:
 	rm -rf $(LIBDIR) $(CLI) $(CLI).bin

@@ -58,6 +58,8 @@ final class CameraController {
         /** Capture {@code token} ended without an image (failure, timeout or teardown). */
         void onCaptureLost(int token);
         void onError(String message);
+        /** A short message for the user that is not an error (e.g. a background merge finished). */
+        void onNotice(String message);
     }
 
     // Qualcomm ISO/exposure priority (what MIUI's Pro mode drives; see miui-hal-spec.md 3.6).
@@ -176,17 +178,43 @@ final class CameraController {
     static final String EXP_TAG = "LumenExp";
     private final File experimentFile;
     private final File cacheDir;     // internal app storage (E23 write test)
+    private final android.content.Context app;
     private Experiment exp = new Experiment();
     private boolean fromFile;
     private boolean dumpedPreview;
     private long stillRequestedNs;
 
-    CameraController(CameraManager manager, Listener listener, MediaSaver saver, File experimentFile, File cacheDir) {
+    CameraController(CameraManager manager, Listener listener, MediaSaver saver, File experimentFile,
+                     android.content.Context context) {
         this.manager = manager;
         this.listener = listener;
         this.saver = saver;
         this.experimentFile = experimentFile;
-        this.cacheDir = cacheDir;
+        this.app = context.getApplicationContext();
+        this.cacheDir = app.getCacheDir();
+    }
+
+    /** Merge mode: publishes the ring's merged DNGs (called on the ring's io thread). */
+    private final RawRing.MergeSink mergeSink = new RawRing.MergeSink() {
+        @Override public void onMergeStarted(int frames) {
+            listener.onNotice("Merging " + frames + " frames…");
+        }
+        @Override public void onMerged(File dng, int frames, long elapsedMs, String report) {
+            saver.saveFile(dng, "_MERGE", "dng", "image/x-adobe-dng", uri -> listener.onNotice(uri != null
+                    ? String.format(Locale.US, "Merged DNG saved (%d frames, %.1f s)", frames, elapsedMs / 1000.0)
+                    : "Merged DNG could not be saved"));
+        }
+        @Override public void onMergeFailed(String message) {
+            listener.onNotice(message);
+        }
+    };
+
+    private String appVersion() {
+        try {
+            return "Lumen " + app.getPackageManager().getPackageInfo(app.getPackageName(), 0).versionName;
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+            return "Lumen";
+        }
     }
 
     // ---------------------------------------------------------------- public API (any thread)
@@ -368,6 +396,8 @@ final class CameraController {
 
     private void startCapture() {
         shotOrientation = jpegOrientation();
+        // E23 bursts: the ring's held frames are from before the press (zero shutter lag).
+        if (ring != null) ring.burst(android.os.SystemClock.elapsedRealtimeNanos(), shotOrientation, System.currentTimeMillis());
         pendingCapture = CAPTURE_SEQ.incrementAndGet();
         listener.onBusy(pendingCapture, "");
         armWatchdog(manualShutter() ? manualExposureNs : 0);
@@ -604,8 +634,23 @@ final class CameraController {
                 Log.i(EXP_TAG, "physical stream " + ps2 + " -> " + sz);
             }
             if (exp.ring) {
-                ring = RawRing.create(lens.chars, exp.ringFormat, exp.ringMaxImages, exp.ringHold,
-                        exp.ringSeconds, exp.ringSnapshot, cacheDir, experimentFile.getParentFile());
+                RawRing.Config c = new RawRing.Config();
+                c.app = appVersion();
+                c.cameraId = lens.id;
+                c.chars = lens.chars;
+                c.format = exp.ringFormat;
+                c.maxImages = exp.ringMaxImages;
+                c.hold = exp.ringHold;
+                c.seconds = exp.ringSeconds;
+                c.snapshotAt = exp.ringSnapshot;
+                c.burstDir = exp.ringBurst ? new File(experimentFile.getParentFile(), "bursts") : null;
+                c.merge = exp.ringMerge ? mergeSink : null;
+                c.poolGpu = exp.ringGpu;
+                c.mergeGpu = exp.ringMergeGpu;
+                c.workDir = cacheDir;
+                c.sensors = app.getSystemService(android.hardware.SensorManager.class);
+                c.writeTestDirs = new File[] {cacheDir, experimentFile.getParentFile()};
+                ring = RawRing.create(c);
                 if (ring != null) outs.add(new OutputConfiguration(ring.reader.getSurface()));
             }
             if (exp.extraYuv != null) {

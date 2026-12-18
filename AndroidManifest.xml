@@ -9,6 +9,8 @@
         android:targetSdkVersion="35" />
 
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Gyroscope above 200 Hz for burst alignment (GyroRecorder); a normal permission. -->
+    <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
     <uses-feature android:name="android.hardware.camera.any" android:required="true" />
 
     <application

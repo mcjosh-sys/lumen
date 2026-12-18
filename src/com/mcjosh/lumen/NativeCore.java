@@ -32,9 +32,11 @@ final class NativeCore {
 
     /**
      * A pool of {@code count} AHardwareBuffers of {@code bytes} each for frames copied out of the
-     * camera (E23, roadmap 3.6). Returns a handle, or 0 with the reason in {@code poolDesc(0)}.
+     * camera (E23, roadmap 3.6). With {@code gpu} the buffers also allow GPU data use, which makes
+     * them uncached for CPU reads (~0.9 GB/s), so ask for it only when the GPU will read the frames.
+     * Returns a handle, or 0 with the reason in {@code poolDesc(0)}.
      */
-    static native long poolCreate(int count, int bytes);
+    static native long poolCreate(int count, int bytes, boolean gpu);
 
     /** What the pool holds, or (for 0) why the last poolCreate on this thread failed. */
     static native String poolDesc(long pool);
@@ -46,6 +48,24 @@ final class NativeCore {
     static native int poolWrite(long pool, int index, String path, int bytes);
 
     static native void poolFree(long pool);
+
+    /**
+     * Writes pool buffers 0..count-1 ({@code frameBytes} each) with a UTF-8 JSON manifest as an LBF
+     * burst file (docs/lbf.md), atomically through path.tmp: 0 or a negative errno.
+     */
+    static native int poolWriteLbf(long pool, int count, String path, byte[] manifest, int frameBytes);
+
+    /**
+     * Merges pool buffers 0..count-1 (the frames of the LBF manifest, oldest first) with Lumen's
+     * align and merge and writes a DNG at {@code path}. Returns a report starting with "ok:" or
+     * "error:". {@code threads} 0 = all cores (they inherit the caller's priority). With {@code gpu}
+     * the merge runs in OpenCL, falling back to the CPU if that fails.
+     */
+    static native String mergeDng(long pool, int count, byte[] manifest, String path, String software, int threads,
+            boolean gpu);
+
+    /** Builds the GPU merge kernel ahead of the first merge: a report starting with "ok:" or "error:". */
+    static native String mergeWarmup();
 
     /** Both reports, or why the library is missing. */
     static String report(int w, int h, int iters) {

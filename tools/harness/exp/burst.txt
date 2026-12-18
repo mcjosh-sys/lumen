@@ -1,0 +1,11 @@
+# Bursts on camera 0: RAW10 ring, each shutter press saves an LBF file in files/bursts
+camera = 0
+raw = off
+ring = on
+ring.format = raw10
+ring.maxImages = 13
+ring.hold = 8
+ring.seconds = 30
+ring.snapshot = 0
+ring.burst = on
+preview.android.statistics.lensShadingMapMode:byte = 1

@@ -1,0 +1,13 @@
+# Merge mode's recipe (Mode.MERGE_MAIN) as an experiment file: RAW10 ring, 8-frame merged DNG per
+# press, merged on the CPU (ring.mergeGpu = off). merge-gpu.txt is the same on the GPU.
+camera = 0
+raw = off
+ring = on
+ring.format = raw10
+ring.hold = 8
+ring.maxImages = 13
+ring.seconds = 0
+ring.snapshot = 0
+ring.merge = on
+preview.android.statistics.lensShadingMapMode:byte = 1
+ring.mergeGpu = off

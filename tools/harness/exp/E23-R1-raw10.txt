@@ -1,0 +1,9 @@
+# E23 R1
+camera = 0
+raw = off
+ring = on
+ring.format = raw10
+ring.maxImages = 13
+ring.hold = 8
+ring.seconds = 30
+ring.snapshot = 10

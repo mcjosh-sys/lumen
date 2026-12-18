@@ -38,6 +38,8 @@ struct ClApi {
     decltype(&clEnqueueMapBuffer) EnqueueMapBuffer;
     decltype(&clEnqueueUnmapMemObject) EnqueueUnmapMemObject;
     decltype(&clEnqueueNDRangeKernel) EnqueueNDRangeKernel;
+    decltype(&clEnqueueFillBuffer) EnqueueFillBuffer;
+    decltype(&clGetKernelWorkGroupInfo) GetKernelWorkGroupInfo;
     decltype(&clFinish) Finish;
     decltype(&clWaitForEvents) WaitForEvents;
     decltype(&clGetEventProfilingInfo) GetEventProfilingInfo;
@@ -47,3 +49,10 @@ struct ClApi {
 // The loaded API, or nullptr when no usable libOpenCL.so was found; *where receives the path
 // that loaded or the last dlerror(). Thread-safe; loads once.
 const ClApi* cl_api(const char** where);
+
+// The first GPU device of the first platform that has one.
+bool cl_first_gpu(const ClApi* cl, cl_platform_id* plat, cl_device_id* dev);
+
+// A context, optionally with the Qualcomm low-priority hint (null and *err set if refused).
+cl_context cl_make_context(const ClApi* cl, cl_platform_id plat, cl_device_id dev, bool low_priority,
+                           cl_int* err);

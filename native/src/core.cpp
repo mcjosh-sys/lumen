@@ -117,33 +117,6 @@ T device_val(const ClApi* cl, cl_device_id d, cl_device_info what) {
     return v;
 }
 
-// The first GPU device of the first platform that has one.
-bool first_gpu(const ClApi* cl, cl_platform_id* plat, cl_device_id* dev) {
-    cl_uint np = 0;
-    if (cl->GetPlatformIDs(0, nullptr, &np) != CL_SUCCESS || np == 0) return false;
-    std::vector<cl_platform_id> ps(np);
-    cl->GetPlatformIDs(np, ps.data(), nullptr);
-    for (cl_platform_id p : ps) {
-        cl_uint nd = 0;
-        if (cl->GetDeviceIDs(p, CL_DEVICE_TYPE_GPU, 1, dev, &nd) == CL_SUCCESS && nd > 0) {
-            *plat = p;
-            return true;
-        }
-    }
-    return false;
-}
-
-// A context, optionally with the Qualcomm low-priority hint (falls back to none if refused).
-cl_context make_context(const ClApi* cl, cl_platform_id plat, cl_device_id dev, bool low_priority,
-                        cl_int* err) {
-    cl_context_properties props[] = {
-        CL_CONTEXT_PLATFORM, (cl_context_properties)plat,
-        CL_CONTEXT_PRIORITY_HINT_QCOM, CL_PRIORITY_HINT_LOW_QCOM,
-        0};
-    if (!low_priority) props[2] = 0;
-    return cl->CreateContext(props, 1, &dev, nullptr, nullptr, err);
-}
-
 const char* kBinKernel = R"CLC(
 // Each work item averages a 2x8 input block into 4 outputs: (a + b + c + d + 2) >> 2.
 __kernel void bin2x2(__global const ushort* in, int in_stride,
@@ -172,7 +145,7 @@ char* lumen_cl_probe(void) {
     appendf(r, "OpenCL library: %s\n", where);
     cl_platform_id plat;
     cl_device_id dev;
-    if (!first_gpu(cl, &plat, &dev)) {
+    if (!cl_first_gpu(cl, &plat, &dev)) {
         appendf(r, "no OpenCL GPU device\n");
         return to_c(r);
     }
@@ -198,7 +171,7 @@ char* lumen_cl_probe(void) {
     }
     appendf(r, "\n");
     cl_int err = 0;
-    cl_context ctx = make_context(cl, plat, dev, true, &err);
+    cl_context ctx = cl_make_context(cl, plat, dev, true, &err);
     appendf(r, "low-priority context (cl_qcom_priority_hint): %s (%d)\n",
             ctx ? "ok" : "refused", err);
     if (ctx) cl->ReleaseContext(ctx);
@@ -257,15 +230,15 @@ char* lumen_bin_bench(int w, int h, int iters) {
     const ClApi* cl = cl_api(&where);
     cl_platform_id plat;
     cl_device_id dev;
-    if (!cl || !first_gpu(cl, &plat, &dev)) {
+    if (!cl || !cl_first_gpu(cl, &plat, &dev)) {
         appendf(r, "  GPU: skipped (%s)\n", cl ? "no GPU device" : where);
         appendf(r, "result: %s\n", ok ? "all outputs identical" : "MISMATCH");
         return to_c(r);
     }
     cl_int err = 0;
-    cl_context ctx = make_context(cl, plat, dev, true, &err);
+    cl_context ctx = cl_make_context(cl, plat, dev, true, &err);
     bool low = ctx != nullptr;
-    if (!ctx) ctx = make_context(cl, plat, dev, false, &err);
+    if (!ctx) ctx = cl_make_context(cl, plat, dev, false, &err);
     cl_queue_properties qprops[] = {CL_QUEUE_PROPERTIES, CL_QUEUE_PROFILING_ENABLE, 0};
     cl_command_queue q = ctx ? cl->CreateCommandQueueWithProperties(ctx, dev, qprops, &err) : nullptr;
     cl_program prog = nullptr;
