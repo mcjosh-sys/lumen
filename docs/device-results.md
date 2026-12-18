@@ -689,3 +689,81 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
 - Next: unpack RAW10 straight into the GPU buffer and build the grey pyramid in the same pass (no
   CPU copy of the frames, no upload copy), then alignment on the GPU (now the largest step, 1.4–2 s
   in the app). A program binary cache (roadmap 3.3) would shorten the warm-up. Hot pixels (3.10).
+
+## 3.3: alignment on the GPU (2026-12-18, `lumen-cli mergecheck`, harness `exp/merge-gpu.txt`, `merge-cpu.txt`)
+- `merge_packed_gpu` (`native/src/merge_cl.cpp`) runs the whole merge from the camera's packed
+  frames:
+  - one pass unpacks RAW10 or RAW16 into 16-bit frames and writes the 2x2-binned grey level;
+  - then the grey pyramid, the reference choice (sharpness) and the tile alignment;
+  - then the merge kernel of the section above, on the frames and offsets already on the GPU.
+
+  The alignment reproduces `merge.cpp` exactly: integer sums, no float contraction, the candidate
+  rounding done in integers. So its offsets are the CPU's. Merge mode and `lumen-cli merge`/`dng`
+  use it (`merge_packed` in `merge_job.cpp`). If it fails, the frames are unpacked on the CPU and
+  the earlier path runs: CPU alignment with the GPU merge, then the CPU merge. `lumen-cli
+  mergecheck` now compares this pipeline with the CPU: the reference, every tile offset and the
+  output.
+- Correctness on the six bursts of 3.5/4.1: the same reference, all 379,512 tile offsets identical
+  (8 frames x 47,439 tiles) and the output within 0.0004 DN. The same holds with 3 frames and with
+  a fixed reference. The merged DNG differs from the CPU one in 341 values, each by one code.
+- Alignment kernels, per pyramid level:
+  - `align_cand_l1`/`_l2`: one item per tile and candidate (up to three offsets from the coarser
+    level). A repeated candidate is skipped: it can't win under the CPU's strict `<`.
+  - `align_search_l1_r2`/`_l2_r4`: one item per tile and row of 2r + 1 search positions. The
+    reference row and the shifted row stay in scalar registers.
+  - `align_pick`: the lowest row result, the first in row-major order among equals.
+
+  L1 sums fit 32 bits (256 x 65535). L2 sums use 64 bits, with `mul24` for the squares. The spec
+  leaves `mul24` implementation-defined above 2^24 − 1, so the program checks it against exact
+  squares when it is built; if the check fails, the GPU path is off.
+- Tuning on the Adreno 660 (all alignment kernels for 8 frames, lumen-cli):
+
+  | Version | Time | Notes |
+  |---|---|---|
+  | one work-group of 64 per tile, distances through local memory | 0.86–1.14 s | 25 or 81 positions over 64 items: most idle |
+  | one item per tile and search row, rows in registers | 755 ms | a wave's lanes on different rows: loads don't coalesce |
+  | + lanes along a tile row, aligned 16-byte reference loads, separate pick | 494 ms | |
+  | + `mul24` for the L2 squares | ~360 ms | level-1 search 257 → 120 ms |
+  | + one item per (tile, candidate), explicit groups of 64 along tile rows, chunked loads in the candidate kernel | **323–345 ms** | used |
+
+  The level-0 search takes ~130 ms, the level-1 search 100–126 ms and the level-0 candidates 52 ms.
+  Without an explicit group size the runtime ran groups down columns: the tile count, 251, is
+  prime. Slower or no gain:
+  - chunked loads with a select shift in the search kernels (130 → 217 ms, register pressure);
+  - 16-bit (`ushort`) registers (level-1 search 257 → 378 ms);
+  - L2 sums split into 16-bit halves.
+
+  `CL_KERNEL_PRIVATE_MEM_SIZE` doesn't reveal spills here: even the trivial `down` kernel reports
+  56–72 B.
+- `lumen-cli` timings, camera idle, after the first run (0.95–1.05 s in all):
+  - upload of the packed frames: 36–58 ms;
+  - unpack, pyramid and reference: 114–130 ms. The kernels take ~28 ms; creating the ~250 MB of
+    frame and grey buffers takes 55–85 ms, because the driver allocates them up front. Creating
+    them on a second thread during the upload slowed the upload by as much.
+  - alignment: 349–399 ms;
+  - merge kernels: 362–367 ms (with statistics);
+  - read back: 19–33 ms.
+
+  For comparison, the CPU alignment takes 0.8–1.2 s plus the unpack. On first use the alignment
+  program builds in 274–372 ms.
+- In the app, the merge job from lock to written DNG (the log's `total`, the same measure as the
+  table above). GPU: 5 shots over two sessions; CPU: 1 shot.
+
+  | Merge | Total | Lock | Upload | Unpack + pyramid | Align | Merge step | DNG |
+  |---|---|---|---|---|---|---|---|
+  | GPU, all of it | 1.06–1.75 s | 20–59 ms | 44–308 ms | 155–551 ms | 360–404 ms (kernels 347–379) | 353–439 ms (kernels 322–356) | 22–61 ms |
+  | CPU | 6.3 s | | | 279 ms (CPU unpack) | 1.18 s | 4.66 s | 35 ms |
+
+  - That is 2.8–3.0 s → 1.06–1.75 s per shot with the GPU.
+  - The kernels take the same time as with the camera idle.
+  - Allocation dominates what remains. The first shot of a session is slowest: unpack 316–551 ms
+    against 155 ms later. In the first session the upload was 158–308 ms against 44–74 ms in the
+    second.
+  - The GPU path no longer keeps a CPU copy of the unpacked frames.
+- Ring drops over a 30 s session (`ring.seconds = 30`, presses at ~5 s and ~17 s):
+  - none at the start, where the warm-up (both programs, 495–660 ms) used to drop 3–11;
+  - one in each press window;
+  - 2 in total, against 14 with the GPU merge alone.
+- Next: stop allocating per shot. Options: keep the GPU buffers between shots, have the merge read
+  the packed frames (no 192 MB unpacked copy), or import the pool's AHardwareBuffers without a copy.
+  A program binary cache would shorten the warm-up. Hot pixels (3.10).
