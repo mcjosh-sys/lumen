@@ -533,3 +533,47 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
     in the background.
   - 3.10 can start from the HAL noise profile as a prior, and the per-frame black level removes the
     need to estimate black from optical-black rows.
+
+## 3.5 and 4.1: LBF bursts and the first merge (2026-12-18, harness `exp/burst.txt`)
+- Capture: with `ring.burst = on`, each shutter press copies the ring's 8 held RAW10 frames into
+  the AHardwareBuffer pool and writes an LBF file (docs/lbf.md) to `files/bursts`. Six bursts by
+  the owner (dim room detail ×3, moving hand ×2, bright window ×1), plus the two test bursts:
+  - File 121 MB: 8 × 15.0 MB frames plus a ~0.9 MB manifest. The results have 218 keys (the
+    `tonemap.curve` type is left out), and the Qualcomm `bayer_grid` and `bayer_exposure` stats
+    blobs take ~16 KB each per frame. The characteristics have only the 82 public keys (getKeys
+    lists no vendor characteristics).
+  - Copy into the pool 18–27 ms, JSON 100–160 ms, write 0.59–0.66 s. The newest frame started
+    66–110 ms before the press.
+  - Gyro: LSM6DSO at 415 Hz (500 Hz requested, with HIGH_SAMPLING_RATE_SENSORS), ~260 samples per
+    burst. Handheld |ω| was 0.035–0.05 rad/s on average; the moving-hand burst reached 0.27 rad/s.
+- Metadata findings:
+  - `colorCorrection.transform` in the ring's (preview-request) results is the identity, so
+    colour comes from `forwardMatrix1` (FM1 == FM2, see the roadmap).
+  - With `statistics.lensShadingMapMode` on, every result has a 17x13 lens shading map with gains
+    up to 4.3 in the corners. The RAW frames are not shading-corrected, so the merge runs on
+    uncorrected data and the map is applied afterwards.
+  - Dim room: the HAL meters 30 ms at analog ISO ~2000 with a 4–5x post-RAW boost, so the RAW
+    frames are ~2.2 stops under the HAL's output. The window scene ran at 10 ms, ISO 1309, no boost.
+  - A first writer bug stored ColorSpaceTransform values as integers (Rational is a Number); it is
+    fixed, and the first two test bursts were deleted.
+- Merge v0 (`lumen-cli merge`, CPU, all cores; `native/src/merge.cpp`):
+  - Method: 2x2-binned grey frames, a 4-level pyramid (×2, ×4, ×4) and 16x16 tiles at a stride
+    of 8. Tile search is L2 on the coarse levels and L1 at the finest, ±4 per level and ±2 at the
+    finest, from the best of 3 upsampled candidates. Then a pairwise Wiener merge per Bayer plane
+    on the same tiles in the DFT domain (raised cosine window, c = 8), with the noise from the
+    frames' own noise profile at each reference tile's level. Reference: the sharpest of the
+    newest 3.
+  - Time for 8 frames of 12MP: grey 40–70 ms, align 0.62–0.78 s, merge 2.7–3.4 s (~6 s with
+    unpacking and renders).
+  - Green noise (MAD of same-colour differences, whole frame) falls 2.7–3.5x (√8 = 2.83).
+  - In 100% crops colour and luma noise are gone, edges and screen detail stay sharp, and the
+    moving hand shows no duplicated copies. A slight smear remains along the moving fingertip.
+    Shadows render lighter because less noise is clipped at black.
+- Open:
+  - Hot pixels survive as coloured dots, because shifted alternates are only partly rejected.
+    This needs the 3.10 hot-pixel list.
+  - Tile offsets in flat areas are random (mean shift 12–30 px in near-static bursts). That is
+    harmless for the merge but wastes search; a gyro prior and a flatness test would fix it.
+  - Speed: OpenCL port (3.3).
+  - The development render has no tone mapping, sharpening or real demosaic (4.2–4.4).
+  - No in-app merge yet.
