@@ -4,10 +4,13 @@
 //   lumen-cli pool [count bytes [dir]]          (default 8 15000000 $TMPDIR: 8 RAW10 frames)
 //   lumen-cli info <burst.lbf>                  burst summary (docs/lbf.md)
 //   lumen-cli render <burst.lbf> <frame> <out.png> [render options]
-//   lumen-cli merge <burst.lbf> <out-prefix> [--ref i] [--frames n] [--c x] [--threads t] [render options]
+//   lumen-cli merge <burst.lbf> <out-prefix> [--ref i] [--frames n] [--c x] [--threads t] [--cpu] [render options]
 //       align and merge (roadmap 4.1); writes <out-prefix>-merged.png and <out-prefix>-ref.png
-//   lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--single i]
+//   lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu] [--single i]
 //       merged DNG (or one frame, --single, -1 = newest) like the app's Merge mode
+//   lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r]
+//       the GPU merge against the CPU merge: timings and the difference of the outputs
+// The merge runs on the GPU (OpenCL) when it is available; --cpu forces the CPU version.
 // Render options: --full (bilinear, full resolution; default 2x2 half resolution),
 //   --crop x,y,w,h (sensor pixels), --ev <stops>, --no-boost, --no-rotate, --no-shading.
 #include <math.h>
@@ -34,9 +37,11 @@ static int usage() {
             "       lumen-cli info <burst.lbf>\n"
             "       lumen-cli render <burst.lbf> <frame> <out.png> [--full] [--crop x,y,w,h] [--ev s]\n"
             "                 [--no-boost] [--no-rotate] [--no-shading]\n"
-            "       lumen-cli merge <burst.lbf> <out-prefix> [--ref i] [--frames n] [--c x] [--threads t]\n"
+            "       lumen-cli merge <burst.lbf> <out-prefix> [--ref i] [--frames n] [--c x] [--threads t] [--cpu]\n"
             "                 [render options]\n"
-            "       lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--single i]\n");
+            "       lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu]\n"
+            "                 [--single i]\n"
+            "       lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r]\n");
     return 2;
 }
 
@@ -172,6 +177,17 @@ static double green_noise(const Burst& b, const float* bayer, const RenderOption
     return 1.4826 * d[d.size() / 2] / sqrt(2.0);
 }
 
+static void print_gpu(const MergeStats& st) {
+    if (st.gpu) {
+        printf("  GPU: upload %.0f ms, kernels %.1f ms, read back %.0f ms", st.gpu_upload_ms, st.gpu_kernel_ms,
+               st.gpu_read_ms);
+        if (st.gpu_build_ms > 0) printf(", program build %.0f ms (first use; %s)", st.gpu_build_ms, st.gpu_info.c_str());
+        printf("\n");
+    } else if (!st.gpu_error.empty()) {
+        printf("  GPU merge unavailable, ran on the CPU: %s\n", st.gpu_error.c_str());
+    }
+}
+
 // Unpacks the newest n frames from first and merges them, printing the statistics.
 static bool merge_unpacked(const Burst& b, int first, int n, const MergeParams& mp, MergeRun* run) {
     size_t npx = static_cast<size_t>(b.width) * b.height;
@@ -182,11 +198,13 @@ static bool merge_unpacked(const Burst& b, int first, int n, const MergeParams& 
         return false;
     }
     const MergeStats& st = run->stats;
-    printf("merged %d frames (%d..%d), reference %d, c %.1f: grey %.0f ms, align %.0f ms, merge %.0f ms\n", n, first,
-           first + n - 1, run->ref, mp.temporal, st.gray_ms, st.align_ms, st.merge_ms);
+    printf("merged %d frames (%d..%d), reference %d, c %.1f: grey %.0f ms, align %.0f ms, merge %.0f ms on the %s\n", n,
+           first, first + n - 1, run->ref, mp.temporal, st.gray_ms, st.align_ms, st.merge_ms, st.gpu ? "GPU" : "CPU");
+    print_gpu(st);
     for (int k = 0; k < n; k++) {
-        printf("  frame %d: scale %.3f, mean shift %.1f px, mean Wiener weight %.3f%s\n", first + k, run->scale[k],
-               st.mean_shift[k], st.rejected[k], first + k == run->ref ? " (reference)" : "");
+        printf("  frame %d: scale %.3f, mean shift %.1f px", first + k, run->scale[k], st.mean_shift[k]);
+        if (!st.rejected.empty()) printf(", mean Wiener weight %.3f", st.rejected[k]);
+        printf("%s\n", first + k == run->ref ? " (reference)" : "");
     }
     return true;
 }
@@ -203,6 +221,7 @@ static int cmd_dng(int argc, char** argv) {
         else if (!strcmp(argv[i], "--c") && i + 1 < argc) mp.temporal = static_cast<float>(atof(argv[++i]));
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) mp.threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--single") && i + 1 < argc) { single = atoi(argv[++i]); want_single = true; }
+        else if (!strcmp(argv[i], "--cpu")) mp.gpu = false;
         else return usage();
     }
     Burst b;
@@ -236,6 +255,7 @@ static int cmd_dng(int argc, char** argv) {
 static int cmd_merge(int argc, char** argv) {
     if (argc < 4) return usage();
     MergeParams mp;
+    mp.stats = true;
     int frames_wanted = 0;
     std::vector<char*> rest = {argv[0], argv[1], argv[2], argv[3], argv[3]};
     for (int i = 4; i < argc; i++) {
@@ -243,6 +263,7 @@ static int cmd_merge(int argc, char** argv) {
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames_wanted = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--c") && i + 1 < argc) mp.temporal = static_cast<float>(atof(argv[++i]));
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) mp.threads = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--cpu")) mp.gpu = false;
         else rest.push_back(argv[i]);
     }
     RenderOptions o;
@@ -269,12 +290,76 @@ static int cmd_merge(int argc, char** argv) {
     return 0;
 }
 
+// lumen-cli mergecheck: the same burst merged on the CPU and on the GPU (same reference and
+// alignment), the time of each and how far apart the outputs are. GPU runs after the first show the
+// time without the program build.
+static int cmd_mergecheck(int argc, char** argv) {
+    if (argc < 3) return usage();
+    MergeParams mp;
+    mp.stats = true;
+    int frames_wanted = 0, runs = 3;
+    for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "--ref") && i + 1 < argc) mp.ref = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames_wanted = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--c") && i + 1 < argc) mp.temporal = static_cast<float>(atof(argv[++i]));
+        else if (!strcmp(argv[i], "--threads") && i + 1 < argc) mp.threads = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--runs") && i + 1 < argc) runs = std::max(1, atoi(argv[++i]));
+        else return usage();
+    }
+    Burst b;
+    if (!load(argv[2], &b)) return 1;
+    int n = frames_wanted > 0 ? std::min(frames_wanted, b.count) : b.count;
+    int first = b.count - n;
+    size_t npx = static_cast<size_t>(b.width) * b.height;
+    std::vector<std::vector<uint16_t>> raw(n, std::vector<uint16_t>(npx));
+    for (int k = 0; k < n; k++) unpack_frame(b, first + k, raw[k].data());
+    MergeRun cpu, gpu;
+    mp.gpu = false;
+    if (!merge_frames(b, raw, first, mp, &cpu)) return 1;
+    printf("CPU: reference %d, align %.0f ms, merge %.0f ms\n", cpu.ref, cpu.stats.align_ms, cpu.stats.merge_ms);
+    mp.gpu = true;
+    mp.ref = cpu.ref;   // the CPU's choice, so both merge the same thing
+    for (int r = 0; r < runs; r++) {
+        if (!merge_frames(b, raw, first, mp, &gpu)) return 1;
+        if (!gpu.stats.gpu) {
+            printf("GPU merge unavailable: %s\n", gpu.stats.gpu_error.c_str());
+            return 1;
+        }
+        printf("GPU run %d: align %.0f ms, merge %.0f ms\n", r + 1, gpu.stats.align_ms, gpu.stats.merge_ms);
+        print_gpu(gpu.stats);
+    }
+    // Differences in raw units (the output is black-subtracted raw values at the newest exposure).
+    double max_abs = 0, sum2 = 0, sum_ref2 = 0;
+    size_t max_at = 0, over_half = 0, over_tenth = 0;
+    for (size_t i = 0; i < npx; i++) {
+        double d = static_cast<double>(gpu.out[i]) - cpu.out[i];
+        double ad = fabs(d);
+        if (ad > max_abs) { max_abs = ad; max_at = i; }
+        sum2 += d * d;
+        sum_ref2 += static_cast<double>(cpu.out[i]) * cpu.out[i];
+        over_half += ad > 0.5;
+        over_tenth += ad > 0.1;
+    }
+    printf("difference GPU - CPU over %zu values: RMS %.3g DN (signal RMS %.1f DN), max %.3g DN at (%zu, %zu) "
+           "where the CPU has %.2f\n",
+           npx, sqrt(sum2 / npx), sqrt(sum_ref2 / npx), max_abs, max_at % b.width, max_at / b.width, cpu.out[max_at]);
+    printf("  values off by more than 0.1 DN: %zu, more than 0.5 DN: %zu\n", over_tenth, over_half);
+    printf("  mean Wiener weight per frame, CPU / GPU:");
+    for (int k = 0; k < n; k++) printf(" %.4f/%.4f", cpu.stats.rejected[k], gpu.stats.rejected[k]);
+    printf("\n");
+    // The DNG keeps value x 16, so 1/16 DN is one DNG code.
+    bool ok = max_abs < 0.5;
+    printf("result: %s\n", ok ? "GPU matches the CPU (all values within 0.5 DN)" : "MISMATCH");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     if (!strcmp(argv[1], "info")) return argc == 3 ? cmd_info(argv[2]) : usage();
     if (!strcmp(argv[1], "render")) return cmd_render(argc, argv);
     if (!strcmp(argv[1], "merge")) return cmd_merge(argc, argv);
     if (!strcmp(argv[1], "dng")) return cmd_dng(argc, argv);
+    if (!strcmp(argv[1], "mergecheck")) return cmd_mergecheck(argc, argv);
     char* out = nullptr;
     if (!strcmp(argv[1], "probe")) {
         out = lumen_cl_probe();

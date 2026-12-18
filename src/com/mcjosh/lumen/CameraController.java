@@ -646,6 +646,7 @@ final class CameraController {
                 c.burstDir = exp.ringBurst ? new File(experimentFile.getParentFile(), "bursts") : null;
                 c.merge = exp.ringMerge ? mergeSink : null;
                 c.poolGpu = exp.ringGpu;
+                c.mergeGpu = exp.ringMergeGpu;
                 c.workDir = cacheDir;
                 c.sensors = app.getSystemService(android.hardware.SensorManager.class);
                 c.writeTestDirs = new File[] {cacheDir, experimentFile.getParentFile()};

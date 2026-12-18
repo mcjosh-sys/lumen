@@ -58,9 +58,14 @@ final class NativeCore {
     /**
      * Merges pool buffers 0..count-1 (the frames of the LBF manifest, oldest first) with Lumen's
      * align and merge and writes a DNG at {@code path}. Returns a report starting with "ok:" or
-     * "error:". {@code threads} 0 = all cores (they inherit the caller's priority).
+     * "error:". {@code threads} 0 = all cores (they inherit the caller's priority). With {@code gpu}
+     * the merge runs in OpenCL, falling back to the CPU if that fails.
      */
-    static native String mergeDng(long pool, int count, byte[] manifest, String path, String software, int threads);
+    static native String mergeDng(long pool, int count, byte[] manifest, String path, String software, int threads,
+            boolean gpu);
+
+    /** Builds the GPU merge kernel ahead of the first merge: a report starting with "ok:" or "error:". */
+    static native String mergeWarmup();
 
     /** Both reports, or why the library is missing. */
     static String report(int w, int h, int iters) {

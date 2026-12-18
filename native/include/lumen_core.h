@@ -54,9 +54,14 @@ LUMEN_API const void* lumen_pool_lock(lumen_pool* p, int index);
 LUMEN_API void lumen_pool_unlock(lumen_pool* p, int index);
 // Merges pool buffers 0..count-1 (the frames of an LBF manifest, oldest first) with Lumen's align
 // and merge and writes the result as a DNG at path. Returns a malloc'd report starting with "ok:"
-// or "error:" (release with lumen_free). threads 0 = all cores.
+// or "error:" (release with lumen_free). threads 0 = all cores. The merge runs on the GPU (OpenCL)
+// unless flags has LUMEN_MERGE_CPU, and falls back to the CPU if the GPU fails (the report says so).
+#define LUMEN_MERGE_CPU 1
 LUMEN_API char* lumen_merge_dng(lumen_pool* p, int count, const char* manifest, size_t manifest_len,
-                                const char* path, const char* software, int threads);
+                                const char* path, const char* software, int threads, int flags);
+// Sets up OpenCL and builds the GPU merge kernel (~0.15-0.2 s, once per process), so the first
+// merge does not pay for it. Returns a malloc'd report starting with "ok:" or "error:".
+LUMEN_API char* lumen_merge_warmup(void);
 // lumen_pool_bench: for a pool with GPU use and one without, allocate it, copy a synthetic frame
 // into every buffer, read every buffer back and, when dir is not null, write the pool to files in
 // dir (deleted afterwards), timing each step.

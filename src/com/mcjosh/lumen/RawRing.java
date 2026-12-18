@@ -63,6 +63,7 @@ final class RawRing {
         int seconds = 60;            // statistics reports until then
         int snapshotAt;              // E23 copy and write test at this second, 0 = never
         boolean poolGpu;             // pool buffers usable by the GPU (uncached for the CPU)
+        boolean mergeGpu = true;     // merge in OpenCL (falls back to the CPU)
         File burstDir;               // LBF bursts, null = off
         MergeSink merge;             // merged DNGs, null = off
         File workDir;
@@ -76,7 +77,7 @@ final class RawRing {
     final ImageReader reader;
     private final String label;
     private final int hold, seconds, snapshotAt;
-    private final boolean realtime, poolGpu;
+    private final boolean realtime, poolGpu, mergeGpu;
     private final File[] dirs;
     private final String cameraId;
     private final CameraCharacteristics chars;
@@ -154,6 +155,7 @@ final class RawRing {
         this.snapshotAt = c.snapshotAt;
         this.realtime = realtime;
         this.poolGpu = c.poolGpu;
+        this.mergeGpu = c.mergeGpu;
         this.dirs = c.writeTestDirs;
         thread.start();
         ioThread.start();
@@ -432,7 +434,7 @@ final class RawRing {
                     File out = new File(workDir, "merge_" + stamp + ".dng");
                     long m0 = System.nanoTime();
                     String report = NativeCore.mergeDng(pool, ts.length, manifest, out.getPath(),
-                            app + " merge (" + ts.length + " frames)", 0);
+                            app + " merge (" + ts.length + " frames)", 0, mergeGpu);
                     long ms = (System.nanoTime() - m0) / 1_000_000;
                     Log.i(TAG, "merge: " + report + "; total " + ms + " ms (json " + Math.round(jsonMs) + " ms)");
                     if (report != null && report.startsWith("ok")) merge.onMerged(out, ts.length, ms, report);
@@ -461,6 +463,14 @@ final class RawRing {
         if (p == 0) return;
         pool = p;
         poolReady = true;
+        if (merge != null && mergeGpu) {
+            // Build the GPU merge kernel now rather than in the first shot's merge (~0.9 s with
+            // the context). OpenCL setup drops 3-11 ring frames wherever it runs (a background
+            // thread dropped more), and before the first shot is the least harmful moment.
+            long w0 = System.nanoTime();
+            String r = NativeCore.mergeWarmup();
+            Log.i(TAG, "merge warm-up: " + r + "; " + (System.nanoTime() - w0) / 1_000_000 + " ms");
+        }
     }
 
     private void write(int n) {

@@ -10,6 +10,7 @@
 
 #include "dng.h"
 #include "lumen_core.h"
+#include "merge_cl.h"
 
 namespace lumen {
 
@@ -60,8 +61,14 @@ char* dup(const std::string& s) {
 
 }  // namespace
 
+extern "C" LUMEN_API char* lumen_merge_warmup(void) {
+    std::string info;
+    bool ok = merge_gpu_warmup(&info);
+    return dup((ok ? "ok: " : "error: ") + info);
+}
+
 extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const char* manifest, size_t manifest_len,
-                                           const char* path, const char* software, int threads) {
+                                           const char* path, const char* software, int threads, int flags) {
     double t0 = now_ms();
     Burst b;
     std::string err;
@@ -99,6 +106,7 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
     double t1 = now_ms();
     MergeParams mp;
     mp.threads = threads;
+    mp.gpu = (flags & LUMEN_MERGE_CPU) == 0;
     MergeRun run;
     if (!merge_frames(b, raw, 0, mp, &run)) return dup("error: merge failed");
     raw.clear();
@@ -108,9 +116,22 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
     o.software = software ? software : "Lumen";
     if (!write_dng(path, b, b.frames[run.ref], run.out.data(), o, &err)) return dup("error: DNG: " + err);
     double t3 = now_ms();
-    char buf[256];
+    const MergeStats& st = run.stats;
+    char buf[512];
     snprintf(buf, sizeof buf,
-             "ok: %d frames, reference %d; unpack %.0f ms, merge %.0f ms (align %.0f), DNG %.0f ms",
-             count, run.ref, t1 - t0, t2 - t1, run.stats.align_ms, t3 - t2);
-    return dup(buf);
+             "ok: %d frames, reference %d; unpack %.0f ms, merge %.0f ms (align %.0f, %s %.0f), DNG %.0f ms",
+             count, run.ref, t1 - t0, t2 - t1, st.align_ms, st.gpu ? "GPU" : "CPU", st.merge_ms, t3 - t2);
+    std::string report = buf;
+    if (st.gpu) {
+        snprintf(buf, sizeof buf, "; GPU upload %.0f ms, kernels %.0f ms, read %.0f ms", st.gpu_upload_ms,
+                 st.gpu_kernel_ms, st.gpu_read_ms);
+        report += buf;
+        if (st.gpu_build_ms > 0) {
+            snprintf(buf, sizeof buf, ", build %.0f ms", st.gpu_build_ms);
+            report += buf;
+        }
+    } else if (mp.gpu) {
+        report += "; GPU unavailable: " + st.gpu_error;
+    }
+    return dup(report);
 }

@@ -1,5 +1,7 @@
 #include "merge.h"
 
+#include "merge_cl.h"
+
 #include <math.h>
 #include <string.h>
 #include <time.h>
@@ -300,6 +302,23 @@ bool merge_bayer(int width, int height, const MergeInput* frames, int count, con
     // Merge, per Bayer plane, 16x16 tiles at a stride of 8 with a raised cosine window.
     const int pw = width / 2, ph = height / 2;
     const int nx = tiles_for(pw), ny = tiles_for(ph);
+    if (p.gpu) {
+        // The same merge in OpenCL (merge_cl.cpp); the CPU version below is the fallback.
+        std::vector<int16_t> offs(static_cast<size_t>(count) * nx * ny * 2, 0);
+        for (int z = 0; z < count; z++) {
+            if (z == ref) continue;
+            for (size_t t = 0; t < field[z].v.size(); t++) {
+                offs[(static_cast<size_t>(z) * nx * ny + t) * 2] = field[z].v[t].dx;
+                offs[(static_cast<size_t>(z) * nx * ny + t) * 2 + 1] = field[z].v[t].dy;
+            }
+        }
+        if (merge_tiles_gpu(width, height, frames, count, ref, offs.data(), nx, ny, p, out, &st, &st.gpu_error)) {
+            st.gpu = true;
+            st.merge_ms = now_ms() - t2;
+            if (stats) *stats = st;
+            return true;
+        }
+    }
     float win[16];
     double w2 = 0;
     for (int k = 0; k < 16; k++) {

@@ -1,7 +1,9 @@
 #include "cl_loader.h"
 
 #include <dlfcn.h>
+
 #include <mutex>
+#include <vector>
 
 namespace {
 
@@ -58,6 +60,8 @@ void load() {
             && sym(lib, "clEnqueueMapBuffer", &a.EnqueueMapBuffer)
             && sym(lib, "clEnqueueUnmapMemObject", &a.EnqueueUnmapMemObject)
             && sym(lib, "clEnqueueNDRangeKernel", &a.EnqueueNDRangeKernel)
+            && sym(lib, "clEnqueueFillBuffer", &a.EnqueueFillBuffer)
+            && sym(lib, "clGetKernelWorkGroupInfo", &a.GetKernelWorkGroupInfo)
             && sym(lib, "clFinish", &a.Finish)
             && sym(lib, "clWaitForEvents", &a.WaitForEvents)
             && sym(lib, "clGetEventProfilingInfo", &a.GetEventProfilingInfo)
@@ -76,4 +80,29 @@ const ClApi* cl_api(const char** where) {
     std::call_once(g_once, load);
     if (where) *where = g_where;
     return g_loaded;
+}
+
+bool cl_first_gpu(const ClApi* cl, cl_platform_id* plat, cl_device_id* dev) {
+    cl_uint np = 0;
+    if (cl->GetPlatformIDs(0, nullptr, &np) != CL_SUCCESS || np == 0) return false;
+    std::vector<cl_platform_id> ps(np);
+    cl->GetPlatformIDs(np, ps.data(), nullptr);
+    for (cl_platform_id p : ps) {
+        cl_uint nd = 0;
+        if (cl->GetDeviceIDs(p, CL_DEVICE_TYPE_GPU, 1, dev, &nd) == CL_SUCCESS && nd > 0) {
+            *plat = p;
+            return true;
+        }
+    }
+    return false;
+}
+
+cl_context cl_make_context(const ClApi* cl, cl_platform_id plat, cl_device_id dev, bool low_priority,
+                           cl_int* err) {
+    cl_context_properties props[] = {
+        CL_CONTEXT_PLATFORM, (cl_context_properties)plat,
+        CL_CONTEXT_PRIORITY_HINT_QCOM, CL_PRIORITY_HINT_LOW_QCOM,
+        0};
+    if (!low_priority) props[2] = 0;
+    return cl->CreateContext(props, 1, &dev, nullptr, nullptr, err);
 }
