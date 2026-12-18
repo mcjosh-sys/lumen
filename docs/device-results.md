@@ -820,3 +820,77 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
 - Merge mode now holds 316 MB of GPU memory next to the 120 MB pool for as long as it runs.
 - Next: the kernels are now ~0.7 s of the ~1 s job (alignment ~375 ms, merge ~330 ms), so they
   are the target. A program binary cache would shorten the warm-up. Hot pixels (3.10).
+
+## 3.3: faster alignment and a kernel cache (2026-12-18, `lumen-cli mergecheck --no-cpu`, harness `exp/merge-gpu.txt`)
+- `LUMEN_CL_PROFILE=1` makes `lumen-cli` print each kernel's device time. Before this step, for 8
+  frames of 12MP:
+  - unpack 27–30 ms, pyramid 3 ms;
+  - level 0: candidates ~52 ms, search 133–147 ms;
+  - level 1: candidates 16–20 ms, search 128–150 ms;
+  - levels 2 and 3: ~20 ms;
+  - merge 365–369 ms (with statistics).
+- Timing note: `mergecheck`'s CPU merge heats the phone enough that later GPU runs slow down (the
+  same merge kernel measured 466–583 ms instead of 366 ms). `--no-cpu` runs only the GPU. Builds
+  were compared run against run, alternating, with the GPU below 71 °C (the phone was charging,
+  battery 50 °C, GPU idle 65–70 °C).
+- Changes, all exact (the same reference and all 379,512 offsets on the six bursts, output within
+  0.0004 DN, also with 3 frames, a fixed reference and the upload path):
+  - **Level-0 search: one work item per tile for all 5 search rows.** The item walks the 20
+    alternate rows once and adds each to the search rows whose reference row it meets, so it loads
+    each row once instead of up to five times. 142 → 83 ms.
+  - **L2 sums in 32 bits** when no grey value can exceed 4095, since 256 × 4095² < 2³². That holds
+    for 10-bit frames at their own exposure (the grey level is at most (4 × 1023 − black) ×
+    scale). The host checks it per merge; otherwise the 64-bit kernels run, in a second program
+    built on first need. Level-1 search 125 → 80 ms, level 2 12.8 → 7.6 ms.
+  - **Reference tile in the merge kernel:** two vector loads when inside the frame, as the other
+    frames already used. 367 → 357 ms.
+  - **Kernel binary cache.** Compiled programs go in the app's `cache/cl` (`lumen-cli`:
+    `LUMEN_CL_CACHE=<dir>`), keyed by source, build options, device and driver version. A later
+    start loads them in 1–3 ms against 0.6–1.3 s of compiling. A file that fails to load is
+    deleted and rebuilt; saving a program removes its older binaries. The new kernels compile
+    slower (alignment 0.56–0.66 → 1.34 s cold), so without the cache the warm-up would have grown.
+- Tried and dropped:
+
+  | Change | Result |
+  |---|---|
+  | Unaligned vector loads (`vload16`/`vload8` at any address) for the alternate rows | search 0: 133 → 195 ms, search 1: 128 → 165 ms |
+  | 3 or 9 search rows per item at L2 | 125 → 234 / 1290 ms with 64-bit sums, 80 → 116 / 115 ms with 32-bit |
+  | One item per tile for the three candidates (reference row loaded once) | candidates level 0: 52 → 64 ms (level 1: 15 → 14) |
+
+- The merge kernel is register-bound and resisted small changes. The measurements:
+  - Emptying its per-frame loop leaves 91 ms. Of the loop, the frame loads account for ~93 ms,
+    the transposes through local memory ~71 ms and the Wiener division ~46 ms; the FFT arithmetic
+    only ~6 ms.
+  - More local memory per group (3 → 2 groups per compute unit) changes nothing. 16 extra live
+    registers cost 20%.
+  - Each wave of 64 holding one FFT half, so the twiddles become constants: 367 → 458 ms. The two
+    halves of a row no longer share loads and local reads, so the traffic doubles. Twiddles by
+    select: worse.
+  - Shared, better-aligned loads for neighbouring Bayer planes: 365 → 376–397 ms.
+  - No second barrier per frame: −11 ms (needs double buffering, which halves the groups).
+  - Pairwise reciprocals for the Wiener weights: no clear change.
+- `lumen-cli`, the third GPU run, alternating builds (8 frames, pool import):
+
+  | Build | In all | Align (kernels) | Merge kernels |
+  |---|---|---|---|
+  | before | 788–792 ms | 348–352 ms (346–349) | 365–367 ms |
+  | now | 675–676 ms | 243–246 ms (241–243) | 354–358 ms |
+
+- In the app, alternating the two APKs (30 s sessions, two presses each, 3.5–3.9 GB available):
+
+  | Build | Warm-up | Align step (kernels) | Merge step (kernels) | Merge job total | Drops in 30 s |
+  |---|---|---|---|---|---|
+  | before | 1.41–2.05 s (compiling) | 356–370 ms (352–363) | 341–368 ms (321–324) | 926–1359 ms | 8, 13 |
+  | now | 0.22–0.31 s (cache) | 247–262 ms (245–257) | 343–401 ms (326–329) | 839–1099 ms | 9, 4 |
+
+  - Seven more sessions of the new build: merge job 805–1268 ms, warm-up 0.22–0.77 s from the
+    cache, 4–19 frames dropped. Both builds dropped more frames than in the morning (2 per
+    session), with the phone hot and short of memory.
+  - The workspace took 180–627 ms to make, against 81–162 ms in the morning.
+  - The first start after installing compiles: a 6.3 s warm-up (alignment 3.7 s) on the hot phone,
+    with 26 frames dropped.
+  - Manifest, read back, DNG and JSON times vary most from shot to shot (DNG 64–321 ms), not the
+    GPU steps.
+- Next: the merge kernel (~325 ms in the app) is now the largest step. It needs fewer live values
+  per item, for example four items per row with radix-4 steps and sub-group shuffles
+  (`cl_qcom_subgroup_shuffle` is available). Then hot pixels (3.10).
