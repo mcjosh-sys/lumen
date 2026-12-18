@@ -37,23 +37,61 @@ import java.util.concurrent.atomic.AtomicInteger;
  * the pool to app storage (internal, then shared), timing both while the ring keeps running.
  * With bursts on, a shutter press copies the held frames into the pool and writes them, with their
  * capture results, the camera characteristics and the gyro samples, as an LBF file (docs/lbf.md).
- * The ring has its own thread, so camera-thread work cannot delay frame handling.
+ * With merging on (Merge mode), the press instead (or also) merges the held frames with Lumen's
+ * align and merge (liblumen.so) into a DNG, handed to a {@link MergeSink}.
+ * The ring has its own thread, so camera-thread work cannot delay frame handling. Bursts are
+ * written and merged on a background-priority io thread (the merge's worker threads inherit it).
  */
 final class RawRing {
+    /** Receives merged DNGs (io thread). */
+    interface MergeSink {
+        /** A press was taken: merging has started. */
+        void onMergeStarted(int frames);
+        /** {@code dng} is a temporary file the sink publishes (and deletes). */
+        void onMerged(File dng, int frames, long elapsedMs, String report);
+        void onMergeFailed(String message);
+    }
+
+    /** What a ring records and does at the shutter. */
+    static final class Config {
+        String app = "Lumen";
+        String cameraId;
+        CameraCharacteristics chars;
+        String format = "raw10";
+        Integer maxImages;           // null: hold + 5
+        int hold = 8;
+        int seconds = 60;            // statistics reports until then
+        int snapshotAt;              // E23 copy and write test at this second, 0 = never
+        boolean poolGpu;             // pool buffers usable by the GPU (uncached for the CPU)
+        File burstDir;               // LBF bursts, null = off
+        MergeSink merge;             // merged DNGs, null = off
+        File workDir;
+        SensorManager sensors;
+        File[] writeTestDirs = new File[0];
+    }
+
     private static final String TAG = CameraController.EXP_TAG;
     private static final long REPORT_MS = 5000, MEMORY_MS = 10000;
 
     final ImageReader reader;
     private final String label;
     private final int hold, seconds, snapshotAt;
-    private final boolean realtime;
+    private final boolean realtime, poolGpu;
     private final File[] dirs;
     private final String cameraId;
     private final CameraCharacteristics chars;
-    private final File burstDir;      // null: bursts off
-    private final GyroRecorder gyro;  // null without a gyroscope or with bursts off
+    private final File burstDir;      // null: LBF bursts off
+    private final MergeSink merge;    // null: merging off
+    private final File workDir;       // temporary files (the merged DNG before it is published)
+    private final GyroRecorder gyro;  // null without a gyroscope or with bursts and merging off
     private final String app;         // "Lumen <version>" for the manifest
-    private final HandlerThread thread = new HandlerThread("raw-ring"), ioThread = new HandlerThread("raw-ring-io");
+    // The io thread copies, writes and merges bursts. Not THREAD_PRIORITY_BACKGROUND: that moves a
+    // thread (and the merge's worker threads, which inherit it) into the background cpuset, the
+    // four little cores here, and a merge took 6-9 s instead of ~3.5 s. Nice 4 keeps all eight
+    // cores while the ring and UI threads (nice 0 and below) still win when they compete.
+    private static final int IO_PRIORITY = 4;
+    private final HandlerThread thread = new HandlerThread("raw-ring"),
+            ioThread = new HandlerThread("raw-ring-io", IO_PRIORITY);
     private final Handler h, io;
     private final long startMs = SystemClock.elapsedRealtime();
 
@@ -79,45 +117,44 @@ final class RawRing {
     private final AtomicInteger withNoise = new AtomicInteger(), withBlack = new AtomicInteger(), withWhite = new AtomicInteger();
 
     /** The ring for this lens, or null (logged) when the camera has no stream of that format. */
-    static RawRing create(String app, String cameraId, CameraCharacteristics chars, String format, Integer maxImages,
-                          int hold, int seconds, int snapshotAt, File burstDir, SensorManager sensors, File... dirs) {
-        int fmt = "raw16".equals(format) ? ImageFormat.RAW_SENSOR : ImageFormat.RAW10;
-        StreamConfigurationMap m = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+    static RawRing create(Config c) {
+        int fmt = "raw16".equals(c.format) ? ImageFormat.RAW_SENSOR : ImageFormat.RAW10;
+        StreamConfigurationMap m = c.chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
         Size[] sizes = m == null ? null : m.getOutputSizes(fmt);
         Size size = null;
         if (sizes != null) for (Size s : sizes) {
             if (size == null || (long) s.getWidth() * s.getHeight() > (long) size.getWidth() * size.getHeight()) size = s;
         }
         if (size == null) {
-            Log.e(TAG, "ring: the camera has no " + format + " stream");
+            Log.e(TAG, "ring: the camera has no " + c.format + " stream");
             return null;
         }
-        int images = maxImages != null ? maxImages : hold + 5;
-        Integer src = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
+        int images = c.maxImages != null ? c.maxImages : c.hold + 5;
+        Integer src = c.chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
         boolean realtime = src != null && src == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
         Log.i(TAG, String.format(Locale.US,
-                "ring: %s %s, min frame %.1f ms, stall %.1f ms, maxImages %d, hold %d, %d s, snapshot at %d s, timestamps %s, bursts %s",
-                format, size, m.getOutputMinFrameDuration(fmt, size) / 1e6, m.getOutputStallDuration(fmt, size) / 1e6,
-                images, hold, seconds, snapshotAt, realtime ? "realtime" : "monotonic",
-                burstDir == null ? "off" : burstDir.toString()));
-        return new RawRing(app, cameraId, chars, size, fmt, format, images, hold, seconds, snapshotAt, realtime, burstDir,
-                burstDir != null ? GyroRecorder.start(sensors) : null, dirs);
+                "ring: %s %s, min frame %.1f ms, stall %.1f ms, maxImages %d, hold %d, %d s, snapshot at %d s, timestamps %s, bursts %s, merge %s",
+                c.format, size, m.getOutputMinFrameDuration(fmt, size) / 1e6, m.getOutputStallDuration(fmt, size) / 1e6,
+                images, c.hold, c.seconds, c.snapshotAt, realtime ? "realtime" : "monotonic",
+                c.burstDir == null ? "off" : c.burstDir.toString(), c.merge == null ? "off" : "on"));
+        return new RawRing(c, size, fmt, images, realtime);
     }
 
-    private RawRing(String app, String cameraId, CameraCharacteristics chars, Size size, int fmt, String label, int maxImages,
-                    int hold, int seconds, int snapshotAt, boolean realtime, File burstDir, GyroRecorder gyro,
-                    File[] dirs) {
-        this.app = app;
-        this.cameraId = cameraId;
-        this.chars = chars;
-        this.burstDir = burstDir;
-        this.gyro = gyro;
-        this.label = label;
-        this.hold = hold;
-        this.seconds = seconds;
-        this.snapshotAt = snapshotAt;
+    private RawRing(Config c, Size size, int fmt, int maxImages, boolean realtime) {
+        this.app = c.app;
+        this.cameraId = c.cameraId;
+        this.chars = c.chars;
+        this.burstDir = c.burstDir;
+        this.merge = c.merge;
+        this.workDir = c.workDir;
+        this.gyro = c.burstDir != null || c.merge != null ? GyroRecorder.start(c.sensors) : null;
+        this.label = c.format;
+        this.hold = c.hold;
+        this.seconds = c.seconds;
+        this.snapshotAt = c.snapshotAt;
         this.realtime = realtime;
-        this.dirs = dirs;
+        this.poolGpu = c.poolGpu;
+        this.dirs = c.writeTestDirs;
         thread.start();
         ioThread.start();
         h = new Handler(thread.getLooper());
@@ -128,12 +165,14 @@ final class RawRing {
         io.postDelayed(this::memory, MEMORY_MS);
     }
 
+    private boolean savesBursts() { return burstDir != null || merge != null; }
+
     // ---------------------------------------------------------------- camera thread
 
     void onResult(TotalCaptureResult r) {
         int n = results.incrementAndGet();
         Long ts = r.get(CaptureResult.SENSOR_TIMESTAMP);
-        if (ts != null && burstDir != null) {
+        if (ts != null && savesBursts()) {
             resultsByTs.put(ts, r);
             resultsByTs.keySet().removeIf(k -> k < ts - 2_000_000_000L);
         }
@@ -191,7 +230,7 @@ final class RawRing {
             rowStride = p.getRowStride();
             Log.i(TAG, String.format(Locale.US, "ring: first frame %dx%d, plane %d bytes, row stride %d, pixel stride %d",
                     img.getWidth(), img.getHeight(), frameBytes, p.getRowStride(), p.getPixelStride()));
-            if (snapshotAt > 0 || burstDir != null) io.post(this::makePool);
+            if (snapshotAt > 0 || savesBursts()) io.post(this::makePool);
         }
         held.addLast(img);
         while (held.size() > hold) held.removeFirst().close();
@@ -267,11 +306,14 @@ final class RawRing {
      * pool is not ready or the previous burst is still being written.
      */
     boolean burst(long shutterNs, int orientation, long createdMs) {
-        if (burstDir == null) return false;
+        if (!savesBursts()) return false;
         if (!poolReady || burstBusy) {
-            Log.w(TAG, "burst skipped: " + (poolReady ? "the previous burst is still being written" : "no pool yet"));
+            String why = poolReady ? "the previous burst is still being processed" : "the frame buffer is not ready yet";
+            Log.w(TAG, "burst skipped: " + why);
+            if (merge != null) merge.onMergeFailed("Merge skipped: " + why);
             return false;
         }
+        if (merge != null) merge.onMergeStarted(hold);
         burstBusy = true;
         h.post(() -> copyBurst(shutterNs, orientation, createdMs));
         return true;
@@ -280,6 +322,7 @@ final class RawRing {
     private void copyBurst(long shutterNs, int orientation, long createdMs) {
         Image[] frames = held.toArray(new Image[0]);
         if (frames.length == 0) {
+            if (merge != null) merge.onMergeFailed("Merge skipped: no frames yet");
             burstBusy = false;
             return;
         }
@@ -291,17 +334,18 @@ final class RawRing {
             int rc = NativeCore.poolCopy(pool, i, b, Math.min(frameBytes, b.capacity()));
             if (rc != 0) {
                 Log.e(TAG, "burst: copy of frame " + i + " failed: " + rc);
+                if (merge != null) merge.onMergeFailed("Merge failed: frame copy error " + rc);
                 burstBusy = false;
                 return;
             }
         }
         double copyMs = (System.nanoTime() - t0) / 1e6;
-        io.post(() -> writeBurst(ts, copyMs, shutterNs, orientation, createdMs));
+        io.post(() -> processBurst(ts, copyMs, shutterNs, orientation, createdMs));
     }
 
     // ---------------------------------------------------------------- io thread
 
-    private void writeBurst(long[] ts, double copyMs, long shutterNs, int orientation, long createdMs) {
+    private void processBurst(long[] ts, double copyMs, long shutterNs, int orientation, long createdMs) {
         try {
             long t0 = System.nanoTime();
             // The newest frame's result can trail its image a little.
@@ -361,24 +405,43 @@ final class RawRing {
             sb.append('}');
             byte[] manifest = sb.toString().getBytes(StandardCharsets.UTF_8);
             double jsonMs = (System.nanoTime() - t0) / 1e6;
-            File dir = burstDir;
-            if (!dir.isDirectory() && !dir.mkdirs()) {
-                Log.e(TAG, "burst: can't create " + dir);
-                return;
+            String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(new Date(createdMs));
+            if (burstDir != null) {
+                File dir = burstDir;
+                if (!dir.isDirectory() && !dir.mkdirs()) {
+                    Log.e(TAG, "burst: can't create " + dir);
+                } else {
+                    File f = new File(dir, "burst_" + stamp + ".lbf");
+                    long w0 = System.nanoTime();
+                    int rc = NativeCore.poolWriteLbf(pool, ts.length, f.getPath(), manifest, frameBytes);
+                    double writeMs = (System.nanoTime() - w0) / 1e6;
+                    if (rc != 0) {
+                        Log.e(TAG, "burst: writing " + f + " failed: " + rc);
+                    } else {
+                        Log.i(TAG, String.format(Locale.US,
+                                "burst saved: %s, %d frames %s, manifest %d KB (%d results missing, %d gyro samples), shutter - newest frame %.1f ms; copy %.0f ms, json %.0f ms, write %.0f ms",
+                                f, ts.length, label, manifest.length / 1024, missing, gyroSamples,
+                                (shutterNs - ts[ts.length - 1]) / 1e6, copyMs, jsonMs, writeMs));
+                    }
+                }
             }
-            String name = "burst_" + new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(new Date(createdMs)) + ".lbf";
-            File f = new File(dir, name);
-            long w0 = System.nanoTime();
-            int rc = NativeCore.poolWriteLbf(pool, ts.length, f.getPath(), manifest, frameBytes);
-            double writeMs = (System.nanoTime() - w0) / 1e6;
-            if (rc != 0) {
-                Log.e(TAG, "burst: writing " + f + " failed: " + rc);
-                return;
+            if (merge != null) {
+                if (missing > 0) {
+                    merge.onMergeFailed("Merge failed: " + missing + " frames have no capture result");
+                } else {
+                    File out = new File(workDir, "merge_" + stamp + ".dng");
+                    long m0 = System.nanoTime();
+                    String report = NativeCore.mergeDng(pool, ts.length, manifest, out.getPath(),
+                            app + " merge (" + ts.length + " frames)", 0);
+                    long ms = (System.nanoTime() - m0) / 1_000_000;
+                    Log.i(TAG, "merge: " + report + "; total " + ms + " ms (json " + Math.round(jsonMs) + " ms)");
+                    if (report != null && report.startsWith("ok")) merge.onMerged(out, ts.length, ms, report);
+                    else {
+                        out.delete();
+                        merge.onMergeFailed("Merge failed: " + report);
+                    }
+                }
             }
-            Log.i(TAG, String.format(Locale.US,
-                    "burst saved: %s, %d frames %s, manifest %d KB (%d results missing, %d gyro samples), shutter - newest frame %.1f ms; copy %.0f ms, json %.0f ms, write %.0f ms",
-                    f, ts.length, label, manifest.length / 1024, missing, gyroSamples,
-                    (shutterNs - ts[ts.length - 1]) / 1e6, copyMs, jsonMs, writeMs));
         } catch (RuntimeException e) {
             Log.e(TAG, "burst failed", e);
         } finally {
@@ -392,7 +455,7 @@ final class RawRing {
             return;
         }
         long t0 = System.nanoTime();
-        long p = NativeCore.poolCreate(hold, frameBytes);
+        long p = NativeCore.poolCreate(hold, frameBytes, poolGpu);
         long ms = (System.nanoTime() - t0) / 1000000;
         Log.i(TAG, "ring pool: " + NativeCore.poolDesc(p) + (p != 0 ? ", allocated in " + ms + " ms" : ""));
         if (p == 0) return;

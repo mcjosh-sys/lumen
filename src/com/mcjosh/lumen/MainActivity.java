@@ -657,6 +657,12 @@ public class MainActivity extends Activity implements CameraController.Listener,
     }
 
     @Override
+    public void onNotice(String message) {
+        Log.i(CameraController.TAG, message);
+        runOnUiThread(() -> toast(message));
+    }
+
+    @Override
     public void onSaved(Uri uri, Bitmap thumbnail, int token) {
         runOnUiThread(() -> {
             endBusy(token);

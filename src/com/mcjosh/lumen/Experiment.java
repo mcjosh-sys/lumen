@@ -46,6 +46,10 @@ import java.util.Locale;
  * ring.burst   = on                          each shutter press saves the held frames, their
  *                                             results, the characteristics and gyro samples as an
  *                                             LBF burst in files/bursts (docs/lbf.md)
+ * ring.merge   = on                          each shutter press also merges the held frames into a
+ *                                             DNG in DCIM/Lumen (Merge mode)
+ * ring.gpu     = on                          frame pool buffers also allow GPU use (uncached for
+ *                                             CPU reads, which slows a CPU merge; default off)
  * base         = photo | night | pro | hires  start from that mode's built-in recipe; the file's
  *                                             lines are added after it (later lines win)
  * camera       = 0                           open this camera id (overrides the lens chips)
@@ -119,7 +123,7 @@ final class Experiment {
     String ringFormat = "raw10";
     Integer ringMaxImages;
     int ringHold = 8, ringSeconds = 60, ringSnapshot = 20;
-    boolean ringBurst;
+    boolean ringBurst, ringMerge, ringGpu;
 
     boolean isEmpty() {
         return session.isEmpty() && preview.isEmpty() && still.isEmpty() && sessionType == null
@@ -268,6 +272,12 @@ final class Experiment {
                 return;
             case "ring.burst":
                 ringBurst = parseBool(rhs);
+                return;
+            case "ring.merge":
+                ringMerge = parseBool(rhs);
+                return;
+            case "ring.gpu":
+                ringGpu = parseBool(rhs);
                 return;
             case "still.swapChroma":
                 swapChroma = parseBool(rhs);

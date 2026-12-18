@@ -239,13 +239,30 @@ final class MediaSaver {
         });
     }
 
+    /**
+     * Publishes a finished file (e.g. a merged DNG made by native code) as
+     * LUMEN_&lt;time&gt;&lt;suffix&gt;.&lt;ext&gt;, deletes it, then calls {@code done} with the new
+     * Uri or null.
+     */
+    void saveFile(java.io.File src, String suffix, String ext, String mime, java.util.function.Consumer<Uri> done) {
+        io.execute(() -> {
+            Uri uri = write(ext, mime, out -> java.nio.file.Files.copy(src.toPath(), out), null, 0, suffix);
+            if (!src.delete()) Log.w(CameraController.TAG, "could not delete " + src);
+            done.accept(uri);
+        });
+    }
+
     private Uri write(String ext, String mime, Writer writer, int token) {
-        return write(ext, mime, writer, null, token);
+        return write(ext, mime, writer, null, token, "");
     }
 
     private Uri write(String ext, String mime, Writer writer, Fixup fixup, int token) {
+        return write(ext, mime, writer, fixup, token, "");
+    }
+
+    private Uri write(String ext, String mime, Writer writer, Fixup fixup, int token, String suffix) {
         String name;
-        synchronized (stamp) { name = "LUMEN_" + stamp.format(new Date()) + "." + ext; }
+        synchronized (stamp) { name = "LUMEN_" + stamp.format(new Date()) + suffix + "." + ext; }
         ContentValues v = new ContentValues();
         v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
         v.put(MediaStore.MediaColumns.MIME_TYPE, mime);

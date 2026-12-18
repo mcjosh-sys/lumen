@@ -9,7 +9,7 @@ import java.util.Locale;
  * it runs on. The key lists are the ones confirmed on the device; see docs/device-results.md.
  */
 enum Mode {
-    NIGHT("Night"), PHOTO("Photo"), PRO("Pro"), HIRES("108MP");
+    NIGHT("Night"), PHOTO("Photo"), MERGE("Merge"), PRO("Pro"), HIRES("108MP");
 
     final String label;
 
@@ -43,6 +43,7 @@ enum Mode {
         switch (this) {
             case PHOTO: return lens.logical ? PHOTO_SAT : "";
             case NIGHT: return String.format(Locale.US, NIGHT_MAIN, size(lens.jpegSize));
+            case MERGE: return MERGE_MAIN;
             case PRO: return PRO_MAIN;
             case HIRES: return HIRES_MAIN;
             default: throw new AssertionError(this);
@@ -93,6 +94,22 @@ enum Mode {
             + "still.xiaomi.mfnr.enabled:byte = 0\n"
             + "still.xiaomi.supernight.enabled:byte = 1\n"
             + "still.xiaomi.mivi.supernight.mode:byte = 0\n";
+
+    /**
+     * Main camera, Lumen's own multi-frame merge (roadmap 4.1): a RAW10 ring on the preview request
+     * keeps the newest 8 frames; each press saves the HAL's single-frame JPEG and merges the 8
+     * frames from before the press into a DNG (RawRing, liblumen.so). The lens shading map is
+     * requested for the DNG's GainMap.
+     */
+    private static final String MERGE_MAIN =
+            "ring = on\n"
+            + "ring.format = raw10\n"
+            + "ring.hold = 8\n"
+            + "ring.maxImages = 13\n"
+            + "ring.seconds = 0\n"
+            + "ring.snapshot = 0\n"
+            + "ring.merge = on\n"
+            + "preview.android.statistics.lensShadingMapMode:byte = 1\n";
 
     /** Main camera, MIUI manual mode; the manual ISO/shutter keys are added per shot. */
     private static final String PRO_MAIN =

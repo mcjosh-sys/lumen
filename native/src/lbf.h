@@ -67,10 +67,15 @@ struct Burst {
 
 bool open_burst(const char* path, Burst* b, std::string* err);
 
+// Fills b's metadata from a manifest for count frames (no file mapping: frame() is not usable).
+// The app uses it for bursts held in memory.
+bool parse_manifest(const char* text, size_t len, int count, Burst* b, std::string* err);
+
 // Lens shading gain of frame m at sensor pixel (x, y), bilinear on the map; 1 without a map.
 float lsc_gain(const Burst& b, const FrameMeta& m, int x, int y);
 
 // Frame i as one u16 per pixel (width x height, tightly packed), black level not subtracted.
 void unpack_frame(const Burst& b, int i, uint16_t* out);
+void unpack_raw(const uint8_t* src, int width, int height, int row_stride, bool raw10, uint16_t* out);
 
 }  // namespace lumen

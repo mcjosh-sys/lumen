@@ -123,11 +123,16 @@ bool open_burst(const char* path, Burst* b, std::string* err) {
             || b->frames_offset + (b->count - 1) * b->slot + b->frame_bytes > b->size) {
         return failf(err, "LBF header does not match the file size (truncated?)");
     }
+    return parse_manifest(reinterpret_cast<const char*>(b->data + man_off), man_len, b->count, b, err);
+}
+
+bool parse_manifest(const char* text, size_t len, int count, Burst* b, std::string* err) {
     std::string jerr;
-    if (!parse_json(reinterpret_cast<const char*>(b->data + man_off), man_len, &b->manifest, &jerr)) {
+    if (!parse_json(text, len, &b->manifest, &jerr)) {
         if (err) *err = "manifest: " + jerr;
         return false;
     }
+    b->count = count;
     const Json& j = b->manifest;
     b->width = static_cast<int>(j["width"].integer());
     b->height = static_cast<int>(j["height"].integer());
@@ -139,7 +144,7 @@ bool open_burst(const char* path, Burst* b, std::string* err) {
     else if (fmt == "RAW16") b->raw10 = false;
     else return failf(err, "unknown raw_format");
     if (b->width <= 0 || b->height <= 0 || (b->width & 3) || (b->height & 1)
-            || static_cast<uint64_t>(b->row_stride) * b->height > b->frame_bytes
+            || (b->frame_bytes && static_cast<uint64_t>(b->row_stride) * b->height > b->frame_bytes)
             || b->row_stride < (b->raw10 ? b->width * 5 / 4 : b->width * 2)) {
         return failf(err, "frame geometry does not fit the frame size");
     }
@@ -151,7 +156,9 @@ bool open_burst(const char* path, Burst* b, std::string* err) {
     float cal[9];
     bool have_cal = calibration_ccm(chars, cal);
     const Json& frames = j["frames"];
-    if (static_cast<int>(frames.size()) != b->count) return failf(err, "manifest frame count differs from header");
+    if (static_cast<int>(frames.size()) != b->count || b->count <= 0) {
+        return failf(err, "manifest frame count differs from the frames given");
+    }
     b->frames.resize(b->count);
     for (int i = 0; i < b->count; i++) {
         FrameMeta& m = b->frames[i];
@@ -205,12 +212,15 @@ float lsc_gain(const Burst& b, const FrameMeta& m, int x, int y) {
 }
 
 void unpack_frame(const Burst& b, int i, uint16_t* out) {
-    const uint8_t* src = b.frame(i);
-    for (int y = 0; y < b.height; y++) {
-        const uint8_t* row = src + static_cast<size_t>(y) * b.row_stride;
-        uint16_t* o = out + static_cast<size_t>(y) * b.width;
-        if (b.raw10) {
-            for (int x = 0; x < b.width; x += 4, row += 5) {
+    unpack_raw(b.frame(i), b.width, b.height, b.row_stride, b.raw10, out);
+}
+
+void unpack_raw(const uint8_t* src, int width, int height, int row_stride, bool raw10, uint16_t* out) {
+    for (int y = 0; y < height; y++) {
+        const uint8_t* row = src + static_cast<size_t>(y) * row_stride;
+        uint16_t* o = out + static_cast<size_t>(y) * width;
+        if (raw10) {
+            for (int x = 0; x < width; x += 4, row += 5) {
                 uint8_t lo = row[4];
                 o[x] = static_cast<uint16_t>((row[0] << 2) | (lo & 3));
                 o[x + 1] = static_cast<uint16_t>((row[1] << 2) | ((lo >> 2) & 3));
@@ -218,7 +228,7 @@ void unpack_frame(const Burst& b, int i, uint16_t* out) {
                 o[x + 3] = static_cast<uint16_t>((row[3] << 2) | ((lo >> 6) & 3));
             }
         } else {
-            memcpy(o, row, static_cast<size_t>(b.width) * 2);
+            memcpy(o, row, static_cast<size_t>(width) * 2);
         }
     }
 }

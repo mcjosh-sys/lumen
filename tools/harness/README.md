@@ -12,6 +12,7 @@ has focus: the owner uses the phone between and during runs.
 | `ring.sh <file> <seconds>` | E23 ring run without taps, with meminfo samples |
 | `bshot.sh <file> <shots> [gap]` | open Lumen, press the shutter `<shots>` times (bursts with `ring.burst = on`) |
 | `nbench.sh <file> [wait]` | open Lumen with `native.bench = on`, print the native report |
+| `mshot.sh [shots] [wait]` | Merge mode without an experiment file: switch the saved mode to Merge, press the shutter, restore the mode, print the merge lines |
 
 Experiment files used by the docs live in `exp/`. Never run `dumpsys media.camera` while camera 0
 or 4 streams (it kills the camera provider).

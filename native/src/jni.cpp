@@ -32,9 +32,10 @@ thread_local char pool_err[160];
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_mcjosh_lumen_NativeCore_poolCreate(JNIEnv*, jclass, jint count, jint bytes) {
+Java_com_mcjosh_lumen_NativeCore_poolCreate(JNIEnv*, jclass, jint count, jint bytes, jboolean gpu) {
     if (bytes <= 0) return 0;
-    return reinterpret_cast<jlong>(lumen_pool_create(count, static_cast<size_t>(bytes), pool_err, sizeof pool_err));
+    return reinterpret_cast<jlong>(
+        lumen_pool_create(count, static_cast<size_t>(bytes), gpu ? 1 : 0, pool_err, sizeof pool_err));
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -84,4 +85,21 @@ Java_com_mcjosh_lumen_NativeCore_poolWriteLbf(JNIEnv* env, jclass, jlong pool, j
     if (m) env->ReleaseByteArrayElements(manifest, m, JNI_ABORT);
     env->ReleaseStringUTFChars(path, p);
     return rc;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_mcjosh_lumen_NativeCore_mergeDng(JNIEnv* env, jclass, jlong pool, jint count, jbyteArray manifest,
+                                          jstring path, jstring software, jint threads) {
+    if (!manifest || !path) return env->NewStringUTF("error: bad arguments");
+    const char* p = env->GetStringUTFChars(path, nullptr);
+    const char* sw = software ? env->GetStringUTFChars(software, nullptr) : nullptr;
+    jsize n = env->GetArrayLength(manifest);
+    jbyte* m = env->GetByteArrayElements(manifest, nullptr);
+    char* report = p && m ? lumen_merge_dng(reinterpret_cast<lumen_pool*>(pool), count, reinterpret_cast<const char*>(m),
+                                            static_cast<size_t>(n), p, sw, threads)
+                          : nullptr;
+    if (m) env->ReleaseByteArrayElements(manifest, m, JNI_ABORT);
+    if (sw) env->ReleaseStringUTFChars(software, sw);
+    if (p) env->ReleaseStringUTFChars(path, p);
+    return take(env, report);
 }
