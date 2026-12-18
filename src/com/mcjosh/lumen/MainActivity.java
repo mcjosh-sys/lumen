@@ -132,7 +132,7 @@ public class MainActivity extends Activity implements CameraController.Listener,
         manager = getSystemService(CameraManager.class);
         experimentFile = new File(getExternalFilesDir(null), "experiment.txt");
         saver = new MediaSaver(getContentResolver(), this);
-        camera = new CameraController(manager, this, saver, experimentFile, getCacheDir());
+        camera = new CameraController(manager, this, saver, experimentFile, this);
         sound = new MediaActionSound();
         sound.load(MediaActionSound.SHUTTER_CLICK);
         orientation = new OrientationEventListener(this) {
@@ -281,7 +281,7 @@ public class MainActivity extends Activity implements CameraController.Listener,
         // The close runs on the camera thread (device.close() can take ~0.6 s); the next controller
         // waits for it before opening the camera again.
         cameraClosed = camera.stop();
-        camera = new CameraController(manager, this, saver, experimentFile, getCacheDir());
+        camera = new CameraController(manager, this, saver, experimentFile, this);
         camera.setDeviceOrientation(deviceOrientation);   // the listener only reports changes
         resumed = false;
         opened = false;

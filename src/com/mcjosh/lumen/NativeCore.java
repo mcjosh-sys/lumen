@@ -47,6 +47,12 @@ final class NativeCore {
 
     static native void poolFree(long pool);
 
+    /**
+     * Writes pool buffers 0..count-1 ({@code frameBytes} each) with a UTF-8 JSON manifest as an LBF
+     * burst file (docs/lbf.md), atomically through path.tmp: 0 or a negative errno.
+     */
+    static native int poolWriteLbf(long pool, int count, String path, byte[] manifest, int frameBytes);
+
     /** Both reports, or why the library is missing. */
     static String report(int w, int h, int iters) {
         if (!AVAILABLE) return "liblumen.so not loaded";

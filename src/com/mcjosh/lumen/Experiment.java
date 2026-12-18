@@ -43,6 +43,9 @@ import java.util.Locale;
  * ring.snapshot = 20                         at this second copy the held frames into an
  *                                             AHardwareBuffer pool and write them to app storage
  *                                             (0 = never; default 20)
+ * ring.burst   = on                          each shutter press saves the held frames, their
+ *                                             results, the characteristics and gyro samples as an
+ *                                             LBF burst in files/bursts (docs/lbf.md)
  * base         = photo | night | pro | hires  start from that mode's built-in recipe; the file's
  *                                             lines are added after it (later lines win)
  * camera       = 0                           open this camera id (overrides the lens chips)
@@ -116,6 +119,7 @@ final class Experiment {
     String ringFormat = "raw10";
     Integer ringMaxImages;
     int ringHold = 8, ringSeconds = 60, ringSnapshot = 20;
+    boolean ringBurst;
 
     boolean isEmpty() {
         return session.isEmpty() && preview.isEmpty() && still.isEmpty() && sessionType == null
@@ -261,6 +265,9 @@ final class Experiment {
                 return;
             case "ring.snapshot":
                 ringSnapshot = Integer.decode(rhs);
+                return;
+            case "ring.burst":
+                ringBurst = parseBool(rhs);
                 return;
             case "still.swapChroma":
                 swapChroma = parseBool(rhs);

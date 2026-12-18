@@ -163,6 +163,80 @@ LUMEN_API int lumen_pool_write(lumen_pool* p, int index, const char* path, size_
     return result;
 }
 
+namespace {
+
+int write_all(int fd, const void* data, size_t len) {
+    const char* c = static_cast<const char*>(data);
+    while (len > 0) {
+        ssize_t n = write(fd, c, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return n < 0 ? -errno : -EIO;
+        c += n;
+        len -= static_cast<size_t>(n);
+    }
+    return 0;
+}
+
+int write_zeros(int fd, size_t len) {
+    static const char zeros[4096] = {};
+    while (len > 0) {
+        size_t n = std::min(len, sizeof zeros);
+        int rc = write_all(fd, zeros, n);
+        if (rc != 0) return rc;
+        len -= n;
+    }
+    return 0;
+}
+
+uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+
+void put32(unsigned char* p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = static_cast<unsigned char>(v >> (8 * i)); }
+void put64(unsigned char* p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = static_cast<unsigned char>(v >> (8 * i)); }
+
+}  // namespace
+
+LUMEN_API int lumen_pool_write_lbf(lumen_pool* p, int count, const char* path, const char* manifest,
+                                   size_t manifest_len, size_t frame_bytes) {
+    if (!p || count <= 0 || count > static_cast<int>(p->bufs.size()) || !path || !manifest
+            || frame_bytes == 0 || frame_bytes > p->bytes) {
+        return -EINVAL;
+    }
+    const uint64_t kAlign = 4096, kHeader = 64;
+    uint64_t frames_offset = align_up(kHeader + manifest_len, kAlign);
+    uint64_t slot = align_up(frame_bytes, kAlign);
+    unsigned char h[64] = {};
+    memcpy(h, "LUMENBF1", 8);
+    put32(h + 8, 1);
+    put32(h + 12, static_cast<uint32_t>(kHeader));
+    put64(h + 16, kHeader);
+    put64(h + 24, manifest_len);
+    put64(h + 32, frames_offset);
+    put64(h + 40, slot);
+    put64(h + 48, frame_bytes);
+    put32(h + 56, static_cast<uint32_t>(count));
+    put32(h + 60, 0);
+
+    std::string tmp = std::string(path) + ".tmp";
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return -errno;
+    int rc = write_all(fd, h, sizeof h);
+    if (rc == 0) rc = write_all(fd, manifest, manifest_len);
+    if (rc == 0) rc = write_zeros(fd, frames_offset - kHeader - manifest_len);
+    for (int i = 0; rc == 0 && i < count; i++) {
+        void* src = nullptr;
+        rc = p->api->lock(p->bufs[i], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &src);
+        if (rc != 0 || !src) { rc = rc ? rc : -EIO; break; }
+        rc = write_all(fd, src, frame_bytes);
+        p->api->unlock(p->bufs[i], nullptr);
+        if (rc == 0 && i + 1 < count) rc = write_zeros(fd, slot - frame_bytes);
+    }
+    if (rc == 0 && fsync(fd) != 0) rc = -errno;
+    if (close(fd) != 0 && rc == 0) rc = -errno;
+    if (rc == 0 && rename(tmp.c_str(), path) != 0) rc = -errno;
+    if (rc != 0) unlink(tmp.c_str());
+    return rc;
+}
+
 LUMEN_API void lumen_pool_free(lumen_pool* p) {
     if (!p) return;
     for (AHardwareBuffer* b : p->bufs) p->api->release(b);

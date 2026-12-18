@@ -176,17 +176,28 @@ final class CameraController {
     static final String EXP_TAG = "LumenExp";
     private final File experimentFile;
     private final File cacheDir;     // internal app storage (E23 write test)
+    private final android.content.Context app;
     private Experiment exp = new Experiment();
     private boolean fromFile;
     private boolean dumpedPreview;
     private long stillRequestedNs;
 
-    CameraController(CameraManager manager, Listener listener, MediaSaver saver, File experimentFile, File cacheDir) {
+    CameraController(CameraManager manager, Listener listener, MediaSaver saver, File experimentFile,
+                     android.content.Context context) {
         this.manager = manager;
         this.listener = listener;
         this.saver = saver;
         this.experimentFile = experimentFile;
-        this.cacheDir = cacheDir;
+        this.app = context.getApplicationContext();
+        this.cacheDir = app.getCacheDir();
+    }
+
+    private String appVersion() {
+        try {
+            return "Lumen " + app.getPackageManager().getPackageInfo(app.getPackageName(), 0).versionName;
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+            return "Lumen";
+        }
     }
 
     // ---------------------------------------------------------------- public API (any thread)
@@ -368,6 +379,8 @@ final class CameraController {
 
     private void startCapture() {
         shotOrientation = jpegOrientation();
+        // E23 bursts: the ring's held frames are from before the press (zero shutter lag).
+        if (ring != null) ring.burst(android.os.SystemClock.elapsedRealtimeNanos(), shotOrientation, System.currentTimeMillis());
         pendingCapture = CAPTURE_SEQ.incrementAndGet();
         listener.onBusy(pendingCapture, "");
         armWatchdog(manualShutter() ? manualExposureNs : 0);
@@ -604,8 +617,11 @@ final class CameraController {
                 Log.i(EXP_TAG, "physical stream " + ps2 + " -> " + sz);
             }
             if (exp.ring) {
-                ring = RawRing.create(lens.chars, exp.ringFormat, exp.ringMaxImages, exp.ringHold,
-                        exp.ringSeconds, exp.ringSnapshot, cacheDir, experimentFile.getParentFile());
+                ring = RawRing.create(appVersion(), lens.id, lens.chars, exp.ringFormat, exp.ringMaxImages, exp.ringHold,
+                        exp.ringSeconds, exp.ringSnapshot,
+                        exp.ringBurst ? new File(experimentFile.getParentFile(), "bursts") : null,
+                        app.getSystemService(android.hardware.SensorManager.class),
+                        cacheDir, experimentFile.getParentFile());
                 if (ring != null) outs.add(new OutputConfiguration(ring.reader.getSurface()));
             }
             if (exp.extraYuv != null) {

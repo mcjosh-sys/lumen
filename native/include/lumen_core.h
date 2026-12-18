@@ -43,6 +43,10 @@ LUMEN_API int lumen_pool_gpu(const lumen_pool* p);
 LUMEN_API int lumen_pool_copy_in(lumen_pool* p, int index, const void* src, size_t bytes);
 LUMEN_API int lumen_pool_write(lumen_pool* p, int index, const char* path, size_t bytes);
 LUMEN_API void lumen_pool_free(lumen_pool* p);
+// Writes pool buffers 0..count-1 (frame_bytes each) and the JSON manifest as an LBF file
+// (docs/lbf.md) at path, through path.tmp, fsync and rename. 0 or a negative errno/status.
+LUMEN_API int lumen_pool_write_lbf(lumen_pool* p, int count, const char* path, const char* manifest,
+                                   size_t manifest_len, size_t frame_bytes);
 // lumen_pool_bench: allocate a pool, copy a synthetic frame into every buffer and, when dir is not
 // null, write the pool to files in dir (deleted afterwards), timing each step.
 LUMEN_API char* lumen_pool_bench(int count, size_t bytes, const char* dir);

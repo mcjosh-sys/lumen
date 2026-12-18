@@ -68,3 +68,20 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_mcjosh_lumen_NativeCore_poolFree(JNIEnv*, jclass, jlong pool) {
     lumen_pool_free(reinterpret_cast<lumen_pool*>(pool));
 }
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_mcjosh_lumen_NativeCore_poolWriteLbf(JNIEnv* env, jclass, jlong pool, jint count, jstring path,
+                                              jbyteArray manifest, jint frameBytes) {
+    if (!path || !manifest || frameBytes <= 0) return -EINVAL;
+    const char* p = env->GetStringUTFChars(path, nullptr);
+    if (!p) return -ENOMEM;
+    jsize n = env->GetArrayLength(manifest);
+    jbyte* m = env->GetByteArrayElements(manifest, nullptr);
+    int rc = m ? lumen_pool_write_lbf(reinterpret_cast<lumen_pool*>(pool), count, p,
+                                      reinterpret_cast<const char*>(m), static_cast<size_t>(n),
+                                      static_cast<size_t>(frameBytes))
+               : -ENOMEM;
+    if (m) env->ReleaseByteArrayElements(manifest, m, JNI_ABORT);
+    env->ReleaseStringUTFChars(path, p);
+    return rc;
+}

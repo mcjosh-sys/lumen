@@ -1,0 +1,10 @@
+# E23 R3
+camera = 0
+raw = off
+session.type = 0x8001
+ring = on
+ring.format = raw10
+ring.maxImages = 13
+ring.hold = 8
+ring.seconds = 25
+ring.snapshot = 10
