@@ -65,11 +65,12 @@ final class NativeCore {
             boolean gpu);
 
     /**
-     * Builds the GPU merge and alignment kernels ahead of the first merge and, with sizes (else 0),
+     * Builds the GPU merge and alignment kernels ahead of the first merge, or loads them from
+     * {@code cacheDir} (null: no cache) where earlier builds left them, and, with sizes (else 0),
      * makes the GPU buffers for merging {@code count} frames of {@code width} x {@code height}, kept
      * until {@link #mergeRelease}: a report starting with "ok:" or "error:".
      */
-    static native String mergeWarmup(int width, int height, int count);
+    static native String mergeWarmup(int width, int height, int count, String cacheDir);
 
     /** Frees the GPU merge's buffers; the next merge makes them again. */
     static native void mergeRelease();

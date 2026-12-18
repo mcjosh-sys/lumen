@@ -47,6 +47,8 @@ void load() {
             && sym(lib, "clCreateCommandQueueWithProperties", &a.CreateCommandQueueWithProperties)
             && sym(lib, "clReleaseCommandQueue", &a.ReleaseCommandQueue)
             && sym(lib, "clCreateProgramWithSource", &a.CreateProgramWithSource)
+            && sym(lib, "clCreateProgramWithBinary", &a.CreateProgramWithBinary)
+            && sym(lib, "clGetProgramInfo", &a.GetProgramInfo)
             && sym(lib, "clBuildProgram", &a.BuildProgram)
             && sym(lib, "clGetProgramBuildInfo", &a.GetProgramBuildInfo)
             && sym(lib, "clReleaseProgram", &a.ReleaseProgram)

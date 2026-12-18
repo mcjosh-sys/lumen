@@ -470,7 +470,9 @@ final class RawRing {
             // shot's merge: before the first shot is the least harmful moment. The buffers stay
             // until close(), like the pool.
             long w0 = System.nanoTime();
-            String r = NativeCore.mergeWarmup(frameWidth, frameHeight, hold);
+            // Compiled kernels are kept in the cache dir: only the first start after an update compiles.
+            String cl = workDir != null ? new File(workDir, "cl").getPath() : null;
+            String r = NativeCore.mergeWarmup(frameWidth, frameHeight, hold, cl);
             Log.i(TAG, "merge warm-up: " + r + "; " + (System.nanoTime() - w0) / 1_000_000 + " ms");
         }
     }

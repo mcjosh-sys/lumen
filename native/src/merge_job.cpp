@@ -143,8 +143,9 @@ char* dup(const std::string& s) {
 
 }  // namespace
 
-extern "C" LUMEN_API char* lumen_merge_warmup(int width, int height, int count) {
+extern "C" LUMEN_API char* lumen_merge_warmup(int width, int height, int count, const char* cache_dir) {
     std::string info;
+    merge_gpu_cache(cache_dir);
     bool ok = merge_gpu_warmup(width, height, count, &info);
     return dup((ok ? "ok: " : "error: ") + info);
 }

@@ -105,8 +105,12 @@ Java_com_mcjosh_lumen_NativeCore_mergeDng(JNIEnv* env, jclass, jlong pool, jint 
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_mcjosh_lumen_NativeCore_mergeWarmup(JNIEnv* env, jclass, jint width, jint height, jint count) {
-    return take(env, lumen_merge_warmup(width, height, count));
+Java_com_mcjosh_lumen_NativeCore_mergeWarmup(JNIEnv* env, jclass, jint width, jint height, jint count,
+                                             jstring cache_dir) {
+    const char* dir = cache_dir ? env->GetStringUTFChars(cache_dir, nullptr) : nullptr;
+    jstring r = take(env, lumen_merge_warmup(width, height, count, dir));
+    if (dir) env->ReleaseStringUTFChars(cache_dir, dir);
+    return r;
 }
 
 extern "C" JNIEXPORT void JNICALL
