@@ -617,3 +617,75 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
   merge. The OpenCL merge (3.3) is the fix.
 - Open: hot pixels (3.10); the ring report stops at the press (`ring.seconds = 0`), so frame drops
   during a merge are not measured yet.
+
+## 3.3: the merge on the GPU (2026-12-18, `lumen-cli mergecheck`, harness `exp/merge-gpu.txt`, `merge-cpu.txt`)
+- `native/src/merge_cl.cpp` is the Wiener merge of 4.1 in OpenCL: the same 16x16 tiles at a stride
+  of 8, raised cosine window, noise model and pairwise Wiener weights. Alignment stays on the CPU.
+  `merge_bayer` runs it by default (`MergeParams::gpu`) and falls back to the CPU merge, with the
+  reason in its report, when OpenCL fails. The app uses it in Merge mode (`ring.mergeGpu = off`
+  for the CPU) and builds the kernel when the ring's pool is made. `lumen-cli merge` and `dng` take
+  `--cpu`; `lumen-cli mergecheck <burst>` merges a burst both ways and compares.
+- Kernel: one work-group of 128 per tile position covering all four Bayer planes. Each item does the
+  even or the odd bins of one row, then of one column, of one plane: a 16-point DFT split into two
+  8-point halves, X[2m + h] = FFT8((x[n] ± x[n + 8]) w^(hn)), with a local-memory transpose in
+  between. FFTs are preprocessor-unrolled on scalar registers with literal twiddles. Tiles of one
+  parity (i mod 2, j mod 2) don't overlap, so four launches add their outputs without atomics.
+- Correctness on the six bursts of 3.5/4.1: GPU − CPU is at most 0.0004 DN (RMS ~1e-5 DN on a
+  signal RMS of 16–133 DN), and the per-frame mean Wiener weights agree to 4 decimals. The merged
+  DNG differs from the CPU one in 277 of 24 MB bytes, each by one code (1/16 DN, rounding at .5).
+  The CPU fallback (OpenCL unloadable) writes a byte-identical DNG. The platform decoder renders the
+  in-app GPU DNG cleanly.
+- `lumen-cli`, camera idle (phone warm, CPU zone ~72 °C, RAM nearly full, so times vary up to
+  1.7x): the merge step takes 2.0–3.7 s on the CPU. On the GPU the kernels take 308 ms (365 ms with
+  the per-frame weight statistics), plus ~90 ms upload and 15–30 ms read back. The program build
+  takes 130–210 ms on first use.
+- Tuning on the Adreno 660 (8 frames of 12MP, kernel time; a synthetic harness reproduced the real
+  times):
+
+  | Kernel | Time | Notes |
+  |---|---|---|
+  | 64 items per tile, `float2[16]` arrays, 16-point FFT per row/column | 3.9 s | arrays in scratch (private 896 B) |
+  | same with named scalars through macros | 1.05 s | private 968 B, max work group 128 |
+  | ...without FFTs / without the frame loop | 0.91 s / 64 ms | latency-bound loop at low occupancy |
+  | ...built with `-qcom-sched-rule=2` | 0.67 s | no gain on the split kernel |
+  | 128 items, even/odd 8-point halves | 0.34 s | live state per item halved |
+  | + two `vload16` row loads for interior tiles | **0.31 s** | used |
+
+  Slower or no gain: the reference spectrum or the accumulator in local memory (17–26 KB per
+  group), a double-buffered transpose (0.34 s), storing only the Hermitian half of the row spectra,
+  `native_recip`/`native_divide`, `qcom_reqd_sub_group_size("half")` (the default; "full" fails
+  to build). Per-frame weight statistics: one item summing 128 values doubled the time (0.74 s),
+  `work_group_reduce_add` added 230 ms, `sub_group_reduce_add` (two sub-groups of 64) adds 55 ms,
+  so statistics are optional and only lumen-cli asks for them.
+- Upload: `clEnqueueWriteBuffer` of 8 x 24 MB took 65–460 ms; a mapped `CL_MEM_ALLOC_HOST_PTR`
+  buffer filled by one `memcpy` thread per frame takes 82–101 ms in lumen-cli and is used. The
+  mapping reads back at ~1.4 GB/s (uncached), so the CPU alignment can't read frames from it.
+- In the app, press to saved DNG (same session, back to back, 2 shots each; first run 2.9–3.8 s):
+
+  | Merge | Total | Unpack | Align | Merge step | DNG |
+  |---|---|---|---|---|---|
+  | GPU | 2.8–3.0 s | 370–458 ms | 1.37–1.46 s | 618–876 ms (upload 265–523, kernels 324–325) | 35–38 ms |
+  | CPU | 8.3 s | 463–491 ms | 1.51 s | 6.0 s | 50–60 ms |
+
+  The kernels take the same ~325 ms as with the camera idle: the camera doesn't slow the GPU merge
+  as it halves the CPU merge. The upload is 3–9x slower than in lumen-cli and the unpack 2–4x slower
+  than in the 4.9 v0 runs (168–185 ms): the GPU path holds the frames twice (192 MB unpacked on the CPU plus
+  192 MB for the GPU) and the output twice (2 x 48 MB), and the low-memory killer ended cached apps
+  during the runs.
+- Ring drops over 30 s sessions (`ring.seconds = 30`, presses at ~5 s and ~17 s), per 5 s window:
+
+  | Window | GPU | CPU |
+  |---|---|---|
+  | 0–5 s (start) | 7 | 0 |
+  | 5–10 s (1st press and merge) | 4 | 6 |
+  | 15–20 s (2nd press and merge) | 3 | 2 |
+  | 30 s total | 14 | 8 |
+
+  - Presses drop a few frames with either merge; this is the first measurement during merges.
+  - Only the GPU sessions drop frames at the start: 3–11 across four sessions, from the warm-up
+    (context ~0.3–0.5 s plus build 0.3–0.6 s in the app). On a background-priority thread instead
+    of the io thread it dropped 11 and the p95 result delay rose from ~90 to 309 ms, so it is not CPU
+    contention. The warm-up stays at the start, before any shot.
+- Next: unpack RAW10 straight into the GPU buffer and build the grey pyramid in the same pass (no
+  CPU copy of the frames, no upload copy), then alignment on the GPU (now the largest step, 1.4–2 s
+  in the app). A program binary cache (roadmap 3.3) would shorten the warm-up. Hot pixels (3.10).
