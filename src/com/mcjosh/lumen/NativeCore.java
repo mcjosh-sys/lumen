@@ -64,8 +64,15 @@ final class NativeCore {
     static native String mergeDng(long pool, int count, byte[] manifest, String path, String software, int threads,
             boolean gpu);
 
-    /** Builds the GPU merge kernel ahead of the first merge: a report starting with "ok:" or "error:". */
-    static native String mergeWarmup();
+    /**
+     * Builds the GPU merge and alignment kernels ahead of the first merge and, with sizes (else 0),
+     * makes the GPU buffers for merging {@code count} frames of {@code width} x {@code height}, kept
+     * until {@link #mergeRelease}: a report starting with "ok:" or "error:".
+     */
+    static native String mergeWarmup(int width, int height, int count);
+
+    /** Frees the GPU merge's buffers; the next merge makes them again. */
+    static native void mergeRelease();
 
     /** Both reports, or why the library is missing. */
     static String report(int w, int h, int iters) {

@@ -101,7 +101,7 @@ final class RawRing {
     private long[] gaps = new long[512], lates = new long[512];
     private int nGaps, nLates, windowImages, acquireFails;
     private long lastTs, firstTs, totalImages, totalDropped, maxGap;
-    private int frameBytes, rowStride;
+    private int frameBytes, rowStride, frameWidth, frameHeight;
     private boolean snapped, finished;
     private int lastResults, lastLost, lastFailed;
 
@@ -230,6 +230,8 @@ final class RawRing {
             Image.Plane p = img.getPlanes()[0];
             frameBytes = p.getBuffer().remaining();
             rowStride = p.getRowStride();
+            frameWidth = img.getWidth();
+            frameHeight = img.getHeight();
             Log.i(TAG, String.format(Locale.US, "ring: first frame %dx%d, plane %d bytes, row stride %d, pixel stride %d",
                     img.getWidth(), img.getHeight(), frameBytes, p.getRowStride(), p.getPixelStride()));
             if (snapshotAt > 0 || savesBursts()) io.post(this::makePool);
@@ -464,11 +466,11 @@ final class RawRing {
         pool = p;
         poolReady = true;
         if (merge != null && mergeGpu) {
-            // Build the GPU merge kernel now rather than in the first shot's merge (~0.9 s with
-            // the context). OpenCL setup drops 3-11 ring frames wherever it runs (a background
-            // thread dropped more), and before the first shot is the least harmful moment.
+            // Build the GPU kernels and make the merge's GPU buffers now rather than in the first
+            // shot's merge: before the first shot is the least harmful moment. The buffers stay
+            // until close(), like the pool.
             long w0 = System.nanoTime();
-            String r = NativeCore.mergeWarmup();
+            String r = NativeCore.mergeWarmup(frameWidth, frameHeight, hold);
             Log.i(TAG, "merge warm-up: " + r + "; " + (System.nanoTime() - w0) / 1_000_000 + " ms");
         }
     }
@@ -527,6 +529,7 @@ final class RawRing {
                 long p = pool;
                 pool = 0;
                 if (p != 0) NativeCore.poolFree(p);
+                if (merge != null && mergeGpu && NativeCore.AVAILABLE) NativeCore.mergeRelease();
             });
             ioThread.quitSafely();
         });

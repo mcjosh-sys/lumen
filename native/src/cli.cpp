@@ -8,8 +8,10 @@
 //       align and merge (roadmap 4.1); writes <out-prefix>-merged.png and <out-prefix>-ref.png
 //   lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu] [--single i]
 //       merged DNG (or one frame, --single, -1 = newest) like the app's Merge mode
-//   lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r]
-//       the GPU pipeline against the CPU merge: timings, reference, offsets and output difference
+//   lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r] [--pool[-gpu]]
+//       the GPU pipeline against the CPU merge: timings, reference, offsets and output difference;
+//       --pool: the GPU reads the frames from AHardwareBuffers like the app's pool (CPU-only usage;
+//       --pool-gpu with GPU usage), imported without a copy
 // The merge runs entirely on the GPU (OpenCL) when it is available; --cpu forces the CPU version.
 // Render options: --full (bilinear, full resolution; default 2x2 half resolution),
 //   --crop x,y,w,h (sensor pixels), --ev <stops>, --no-boost, --no-rotate, --no-shading.
@@ -20,6 +22,7 @@
 #include <time.h>
 
 #include <algorithm>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -28,6 +31,7 @@
 #include "dng.h"
 #include "merge.h"
 #include "merge_job.h"
+#include "pool.h"
 #include "preview.h"
 
 using namespace lumen;
@@ -42,7 +46,8 @@ static int usage() {
             "                 [render options]\n"
             "       lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu]\n"
             "                 [--single i]\n"
-            "       lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r]\n");
+            "       lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r]"
+            " [--pool | --pool-gpu]\n");
     return 2;
 }
 
@@ -180,9 +185,11 @@ static double green_noise(const Burst& b, const float* bayer, const RenderOption
 
 static void print_gpu(const MergeStats& st) {
     if (st.gpu_align) {
-        printf("  GPU: upload %.0f ms, unpack + pyramid %.0f ms, align %.0f ms (kernels %.1f ms), merge kernels %.1f ms,"
+        printf("  GPU: %s %.0f ms, unpack + pyramid %.0f ms, align %.0f ms (kernels %.1f ms), merge kernels %.1f ms,"
                " read back %.0f ms",
-               st.gpu_upload_ms, st.gray_ms, st.align_ms, st.gpu_align_ms, st.gpu_kernel_ms, st.gpu_read_ms);
+               st.gpu_import ? "import" : "upload", st.gpu_upload_ms, st.gray_ms, st.align_ms, st.gpu_align_ms,
+               st.gpu_kernel_ms, st.gpu_read_ms);
+        if (st.gpu_alloc_ms > 0) printf(", buffers made in %.0f ms", st.gpu_alloc_ms);
         if (st.gpu_build_ms > 0) printf(", program build %.0f ms (first use; %s)", st.gpu_build_ms, st.gpu_info.c_str());
         printf("\n");
     } else if (st.gpu) {
@@ -318,9 +325,11 @@ static int cmd_mergecheck(int argc, char** argv) {
     if (argc < 3) return usage();
     MergeParams mp;
     mp.stats = true;
-    int frames_wanted = 0, runs = 3;
+    int frames_wanted = 0, runs = 3, pool_gpu = -1;
     for (int i = 3; i < argc; i++) {
-        if (!strcmp(argv[i], "--ref") && i + 1 < argc) mp.ref = atoi(argv[++i]);
+        if (!strcmp(argv[i], "--pool")) pool_gpu = 0;
+        else if (!strcmp(argv[i], "--pool-gpu")) pool_gpu = 1;
+        else if (!strcmp(argv[i], "--ref") && i + 1 < argc) mp.ref = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames_wanted = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--c") && i + 1 < argc) mp.temporal = static_cast<float>(atof(argv[++i]));
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) mp.threads = atoi(argv[++i]);
@@ -345,9 +354,38 @@ static int cmd_mergecheck(int argc, char** argv) {
     }
     mp.gpu = true;
     const std::vector<const uint8_t*> packed = packed_frames(b, first, n);
+    // With --pool, the frames in AHardwareBuffers as the app's ring copies them.
+    std::unique_ptr<lumen_pool, void (*)(lumen_pool*)> pool(nullptr, lumen_pool_free);
+    std::vector<AHardwareBuffer*> ahb;
+    if (pool_gpu >= 0) {
+        char perr[256];
+        const size_t fb = static_cast<size_t>(b.row_stride) * b.height;
+        pool.reset(lumen_pool_create(n, fb, pool_gpu, perr, sizeof perr));
+        if (!pool) {
+            fprintf(stderr, "pool: %s\n", perr);
+            return 1;
+        }
+        for (int k = 0; k < n; k++) {
+            if (lumen_pool_copy_in(pool.get(), k, packed[k], fb) != 0) {
+                fprintf(stderr, "pool: copy into buffer %d failed\n", k);
+                return 1;
+            }
+            ahb.push_back(pool_buffer(pool.get(), k));
+        }
+        printf("frames in a pool of %d AHardwareBuffers (%s usage), imported by the GPU\n", n,
+               lumen_pool_gpu(pool.get()) ? "GPU" : "CPU-only");
+    }
     for (int r = 0; r < runs; r++) {
         double t0 = now_ms();
-        if (!merge_packed(b, packed, first, mp, false, &gpu)) return 1;
+        if (pool) {
+            std::string err;
+            if (!merge_ahb_gpu(b, ahb, first, mp, &gpu, &err)) {
+                printf("GPU pipeline on the pool failed: %s\n", err.c_str());
+                return 1;
+            }
+        } else if (!merge_packed(b, packed, first, mp, false, &gpu)) {
+            return 1;
+        }
         double total = now_ms() - t0;
         if (!gpu.stats.gpu_align) {
             printf("GPU pipeline unavailable: %s\n", gpu.stats.gpu_error.c_str());

@@ -17,7 +17,7 @@ SRCS := src/core.cpp src/cl_loader.cpp src/pool.cpp src/merge.cpp src/merge_cl.c
 	src/json.cpp
 # lumen-cli only: development renders (zlib for PNG, Termux's libz).
 CLI_SRCS := src/cli.cpp src/preview.cpp
-HDRS := include/lumen_core.h src/cl_loader.h src/lbf.h src/json.h src/preview.h src/merge.h src/merge_cl.h src/merge_job.h src/dng.h
+HDRS := include/lumen_core.h src/cl_loader.h src/lbf.h src/json.h src/preview.h src/merge.h src/merge_cl.h src/merge_job.h src/dng.h src/pool.h
 
 .PHONY: lib cli clean
 lib: $(LIBDIR)/liblumen.so $(LIBDIR)/libc++_shared.so

@@ -105,6 +105,11 @@ Java_com_mcjosh_lumen_NativeCore_mergeDng(JNIEnv* env, jclass, jlong pool, jint 
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_mcjosh_lumen_NativeCore_mergeWarmup(JNIEnv* env, jclass) {
-    return take(env, lumen_merge_warmup());
+Java_com_mcjosh_lumen_NativeCore_mergeWarmup(JNIEnv* env, jclass, jint width, jint height, jint count) {
+    return take(env, lumen_merge_warmup(width, height, count));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_mcjosh_lumen_NativeCore_mergeRelease(JNIEnv*, jclass) {
+    lumen_merge_release();
 }

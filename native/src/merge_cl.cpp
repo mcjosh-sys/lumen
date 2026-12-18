@@ -228,15 +228,16 @@ void merge_tiles(__global const ushort* frames, int width, int height, int count
 const char* kAlignSource = R"CLC(
 #pragma OPENCL FP_CONTRACT OFF
 
-// Rows 2y and 2y + 1 of frame z, pixels 4g .. 4g + 3: unpacked into frames, and grey pixels 2g and
-// 2g + 1 of row y as merge.cpp's grey(): (2x2 sum - black4) * scale + 0.5, clamped to [0, 65535]
-// and truncated. RAW10 packs 4 pixels in 5 bytes: bits 9..2 of each, then a byte of bits 1..0.
+// Rows 2y and 2y + 1 of frame z (at offset in packed), pixels 4g .. 4g + 3: unpacked into frames,
+// and grey pixels 2g and 2g + 1 of row y as merge.cpp's grey(): (2x2 sum - black4) * scale + 0.5,
+// clamped to [0, 65535] and truncated. RAW10 packs 4 pixels in 5 bytes: bits 9..2 of each, then a
+// byte of bits 1..0.
 //   gpar  per frame: black4 (sum of the 4 black levels), scale
-__kernel void unpack_grey(__global const uchar* packed, ulong frame_bytes, int row_stride, int raw10,
-                          int width, int height, __global const float* gpar, __global ushort* frames,
+__kernel void unpack_grey(__global const uchar* packed, ulong offset, int row_stride, int raw10, int width,
+                          int height, int z, __global const float* gpar, __global ushort* frames,
                           __global ushort* grey) {
-    const int g = get_global_id(0), y = get_global_id(1), z = get_global_id(2);
-    __global const uchar* r0 = packed + z * frame_bytes + (size_t)(2 * y) * row_stride;
+    const int g = get_global_id(0), y = get_global_id(1);
+    __global const uchar* r0 = packed + offset + (size_t)(2 * y) * row_stride;
     __global const uchar* r1 = r0 + row_stride;
     ushort4 a, b;
     if (raw10) {
@@ -529,6 +530,53 @@ struct Program {
     }
 };
 
+int tiles_for(int n) { return (n + 7) / 8 + 1; }   // as in merge.cpp: 16x16 tiles at a stride of 8
+
+// The alignment pyramid of merge.cpp: level 0 is the 2x2-binned frame, then factors 2, 4, 4.
+// kRadius and the L1 / L2 choice must match the search kernels built (align_program_locked).
+constexpr int kLevels = 4, kFactor[kLevels] = {1, 2, 4, 4}, kRadius[kLevels] = {2, 4, 4, 4};
+
+// Level sizes and tile counts for width x height frames; per frame, the most tiles of any level
+// and the most search rows (tiles x (2r + 1)).
+struct Pyramid {
+    int w[kLevels], h[kLevels], nx[kLevels], ny[kLevels];
+    size_t max_tiles = 0, max_rows = 0;
+    Pyramid(int width, int height) {
+        w[0] = width / 2;
+        h[0] = height / 2;
+        for (int l = 1; l < kLevels; l++) {
+            w[l] = w[l - 1] / kFactor[l];
+            h[l] = h[l - 1] / kFactor[l];
+        }
+        for (int l = 0; l < kLevels; l++) {
+            nx[l] = tiles_for(w[l]);
+            ny[l] = tiles_for(h[l]);
+            const size_t n = static_cast<size_t>(nx[l]) * ny[l];
+            max_tiles = std::max(max_tiles, n);
+            max_rows = std::max(max_rows, n * (2 * kRadius[l] + 1));
+        }
+    }
+};
+
+// merge_packed_gpu's buffers, kept between merges of frames of the same size and at most count
+// frames until merge_gpu_release: the driver allocates up front, which took 55-85 ms per merge for
+// these ~330 MB in lumen-cli and up to ~0.5 s in the app under memory pressure.
+struct Workspace {
+    int width = 0, height = 0, count = 0;
+    size_t bytes = 0;
+    cl_mem frames = nullptr, out = nullptr, cbest = nullptr, cdist = nullptr, rows = nullptr;
+    cl_mem grey[kLevels] = {}, field[kLevels] = {};
+    void release(const ClApi* cl) {
+        for (cl_mem* m : {&frames, &out, &cbest, &cdist, &rows, &grey[0], &grey[1], &grey[2], &grey[3], &field[0],
+                          &field[1], &field[2], &field[3]}) {
+            if (*m) cl->ReleaseMemObject(*m);
+            *m = nullptr;
+        }
+        width = height = count = 0;
+        bytes = 0;
+    }
+};
+
 // The OpenCL state, made on first use and kept for the life of the process. A low-priority
 // context keeps the viewfinder's GPU work ahead of the merge.
 struct Gpu {
@@ -538,6 +586,7 @@ struct Gpu {
     cl_command_queue q = nullptr;
     std::string error;
     Program merge_plain, merge_stats, align;
+    Workspace ws;
 };
 
 std::mutex g_mutex;
@@ -755,7 +804,7 @@ cl_mem upload_locked(Gpu* g, Scope& sc, const void* const* src, int count, size_
 
 // The merge kernels on frames already on the GPU (count frames of width x height u16) with tile
 // offsets doffs (count x ny x nx short2), into out; the shared second half of both entry points.
-bool merge_on_gpu_locked(Gpu* g, Scope& sc, cl_kernel k, cl_mem dframes, cl_mem doffs, int width, int height,
+bool merge_on_gpu_locked(Gpu* g, Scope& sc, cl_kernel k, cl_mem dframes, cl_mem doffs, cl_mem dout, int width, int height,
                          const MergeInput* frames, int count, int ref, int nx, int ny, const MergeParams& p,
                          float* out, MergeStats* stats, std::string* err) {
     const ClApi* cl = g->cl;
@@ -786,7 +835,7 @@ bool merge_on_gpu_locked(Gpu* g, Scope& sc, cl_kernel k, cl_mem dframes, cl_mem 
     cl_mem dfpar = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, fpar.size() * 4,
                                            fpar.data(), &e));
     cl_mem dnpar = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, sizeof npar, npar, &e));
-    cl_mem dout = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, npx * 4, nullptr, &e));
+    if (!dout) dout = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, npx * 4, nullptr, &e));
     cl_mem drej = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, nrej * 4, nullptr, &e));
     if (!dfpar || !dnpar || !dout || !drej) return fail("buffer");
     const float zero = 0;
@@ -853,11 +902,50 @@ bool merge_on_gpu_locked(Gpu* g, Scope& sc, cl_kernel k, cl_mem dframes, cl_mem 
     return true;
 }
 
-int tiles_for(int n) { return (n + 7) / 8 + 1; }   // as in merge.cpp: 16x16 tiles at a stride of 8
+// The workspace for count frames of width x height, made (*made set) if it is missing or too
+// small; null with the reason in *err.
+Workspace* workspace_locked(Gpu* g, int width, int height, int count, std::string* err, bool* made = nullptr) {
+    Workspace& ws = g->ws;
+    if (ws.frames && ws.width == width && ws.height == height && ws.count >= count) return &ws;
+    if (made) *made = true;
+    const ClApi* cl = g->cl;
+    ws.release(cl);
+    const Pyramid pyr(width, height);
+    const size_t npx = static_cast<size_t>(width) * height;
+    cl_int e = 0;
+    auto make = [&](size_t bytes) {
+        cl_mem m = e == CL_SUCCESS ? cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, bytes, nullptr, &e) : nullptr;
+        if (m) ws.bytes += bytes;
+        return m;
+    };
+    ws.frames = make(count * npx * 2);
+    ws.out = make(npx * 4);
+    for (int l = 0; l < kLevels; l++) {
+        ws.grey[l] = make(static_cast<size_t>(count) * pyr.w[l] * pyr.h[l] * 2);
+        ws.field[l] = make(static_cast<size_t>(count) * pyr.nx[l] * pyr.ny[l] * 4);
+    }
+    ws.cbest = make(3 * count * pyr.max_tiles * 4);
+    ws.cdist = make(3 * count * pyr.max_tiles * 8);
+    ws.rows = make(count * pyr.max_rows * 8);
+    if (e != CL_SUCCESS || !ws.rows) {
+        *err = "workspace buffers (" + std::to_string(ws.bytes >> 20) + " MB so far) failed: " + std::to_string(e);
+        ws.release(cl);
+        return nullptr;
+    }
+    ws.width = width;
+    ws.height = height;
+    ws.count = count;
+    return &ws;
+}
 
 }  // namespace
 
-bool merge_gpu_warmup(std::string* info) {
+void merge_gpu_release() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_gpu && g_gpu->cl) g_gpu->ws.release(g_gpu->cl);
+}
+
+bool merge_gpu_warmup(int width, int height, int count, std::string* info) {
     std::lock_guard<std::mutex> lock(g_mutex);
     Gpu* g = gpu_locked();
     if (!g->q) {
@@ -865,8 +953,15 @@ bool merge_gpu_warmup(std::string* info) {
         return false;
     }
     if (!merge_kernel_locked(g, false, info) || !align_program_locked(g, info)) return false;
-    *info = "built " + g->merge_plain.info + "; " + g->align.info;
+    std::string built = "built " + g->merge_plain.info + "; " + g->align.info;
     g->merge_plain.reported = g->align.reported = true;   // not part of a merge's time any more
+    if (width > 0 && height > 0 && count > 0) {
+        double t0 = now_ms();
+        Workspace* ws = workspace_locked(g, width, height, count, info);
+        if (!ws) return false;
+        appendf(built, "; workspace %zu MB in %.0f ms", ws->bytes >> 20, now_ms() - t0);
+    }
+    *info = built;
     return true;
 }
 
@@ -897,15 +992,17 @@ bool merge_tiles_gpu(int width, int height, const MergeInput* frames, int count,
         return false;
     }
     stats->gpu_upload_ms = now_ms() - t0;
-    return merge_on_gpu_locked(g, sc, k, dframes, doffs, width, height, frames, count, ref, nx, ny, p, out, stats, err);
+    return merge_on_gpu_locked(g, sc, k, dframes, doffs, nullptr, width, height, frames, count, ref, nx, ny, p, out, stats,
+                               err);
 }
 
 bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count, const MergeParams& p, float* out,
                       MergeStats* stats, std::string* err) {
     const int width = pf.width, height = pf.height;
+    const bool import = !pf.ahb.empty();
     if (width < 64 || height < 64 || width % 4 || height % 2 || count < 1
-        || static_cast<int>(pf.data.size()) != count || pf.row_stride < (pf.raw10 ? width * 5 / 4 : width * 2)
-        || (!pf.raw10 && pf.row_stride % 2)) {
+        || static_cast<int>(import ? pf.ahb.size() : pf.data.size()) != count
+        || pf.row_stride < (pf.raw10 ? width * 5 / 4 : width * 2) || (!pf.raw10 && pf.row_stride % 2)) {
         *err = "unsupported frame layout";
         return false;
     }
@@ -932,36 +1029,43 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
     };
     MergeStats st = *stats;
 
-    // kRadius and the L1 / L2 choice must match the search kernels built (align_program_locked).
-    const int kLevels = 4, kFactor[kLevels] = {1, 2, 4, 4}, kRadius[kLevels] = {2, 4, 4, 4};
-    int lw[kLevels], lh[kLevels];
-    lw[0] = width / 2;
-    lh[0] = height / 2;
-    for (int l = 1; l < kLevels; l++) {
-        lw[l] = lw[l - 1] / kFactor[l];
-        lh[l] = lh[l - 1] / kFactor[l];
-    }
-    const size_t npx = static_cast<size_t>(width) * height;
+    const double ta = now_ms();
+    bool made = false;
+    Workspace* ws = workspace_locked(g, width, height, count, err, &made);
+    if (!ws) return false;
+    if (made) st.gpu_alloc_ms = now_ms() - ta;
+    const Pyramid pyr(width, height);
+    const int *lw = pyr.w, *lh = pyr.h, *lnx = pyr.nx, *lny = pyr.ny;
 
-    // 1. Packed frames into one host-visible buffer.
+    // 1. The packed frames on the GPU: imported in place (~0.3-0.5 ms per 15 MB frame), or copied
+    // into one host-visible buffer. Frame z is at packed[z] + offset[z].
     double t0 = now_ms();
     const size_t frame_bytes = static_cast<size_t>(pf.row_stride) * height;
-    std::vector<const void*> src(pf.data.begin(), pf.data.end());
-    cl_mem dpacked = upload_locked(g, sc, src.data(), count, frame_bytes, &e);
-    if (!dpacked || (e = cl->Finish(g->q)) != CL_SUCCESS) return fail("frame upload");
+    std::vector<cl_mem> packed(count);
+    std::vector<cl_ulong> offset(count, 0);
+    if (import) {
+        for (int z = 0; z < count; z++) {
+            // IO-coherent: the GPU sees the CPU's cached writes into the pool.
+            ClAhbHostPtr hp{CL_MEM_ANDROID_AHARDWAREBUFFER_HOST_PTR_QCOM, CL_MEM_HOST_IOCOHERENT_QCOM, pf.ahb[z]};
+            packed[z] = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_ONLY | CL_MEM_USE_HOST_PTR | CL_MEM_EXT_HOST_PTR_QCOM,
+                                                frame_bytes, &hp, &e));
+            if (!packed[z]) return fail("frame import");
+        }
+    } else {
+        std::vector<const void*> src(pf.data.begin(), pf.data.end());
+        cl_mem all = upload_locked(g, sc, src.data(), count, frame_bytes, &e);
+        if (!all || (e = cl->Finish(g->q)) != CL_SUCCESS) return fail("frame upload");
+        for (int z = 0; z < count; z++) {
+            packed[z] = all;
+            offset[z] = z * frame_bytes;
+        }
+    }
     double t1 = now_ms();
     st.gpu_upload_ms = t1 - t0;
 
-    // 2. Unpack and the grey pyramid: level 0 is the 2x2-binned frame, then factors 2, 4, 4. The
-    // driver allocates buffers up front: ~60-85 ms for these ~250 MB (no faster on a second thread
-    // during the upload, which then slows by as much).
-    cl_mem dframes = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, count * npx * 2, nullptr, &e));
-    cl_mem dgrey[kLevels];
-    for (int l = 0; l < kLevels; l++) {
-        dgrey[l] = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE,
-                                           static_cast<size_t>(count) * lw[l] * lh[l] * 2, nullptr, &e));
-        if (!dgrey[l]) return fail("grey buffer");
-    }
+    // 2. Unpack and the grey pyramid.
+    cl_mem dframes = ws->frames;
+    cl_mem* dgrey = ws->grey;
     std::vector<float> gpar(static_cast<size_t>(count) * 2);
     for (int z = 0; z < count; z++) {
         gpar[2 * z] = meta[z].black[0] + meta[z].black[1] + meta[z].black[2] + meta[z].black[3];
@@ -969,23 +1073,23 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
     }
     cl_mem dgpar = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, gpar.size() * 4,
                                            gpar.data(), &e));
-    if (!dframes || !dgpar) return fail("frame buffer");
-    {
-        cl_ulong fb = frame_bytes;
+    if (!dgpar) return fail("parameter buffer");
+    for (int z = 0; z < count; z++) {
         int rs = pf.row_stride, r10 = pf.raw10 ? 1 : 0;
         int a = 0;
-        cl->SetKernelArg(kunpack, a++, sizeof dpacked, &dpacked);
-        cl->SetKernelArg(kunpack, a++, sizeof fb, &fb);
+        cl->SetKernelArg(kunpack, a++, sizeof packed[z], &packed[z]);
+        cl->SetKernelArg(kunpack, a++, sizeof offset[z], &offset[z]);
         cl->SetKernelArg(kunpack, a++, sizeof rs, &rs);
         cl->SetKernelArg(kunpack, a++, sizeof r10, &r10);
         cl->SetKernelArg(kunpack, a++, sizeof width, &width);
         cl->SetKernelArg(kunpack, a++, sizeof height, &height);
+        cl->SetKernelArg(kunpack, a++, sizeof z, &z);
         cl->SetKernelArg(kunpack, a++, sizeof dgpar, &dgpar);
         cl->SetKernelArg(kunpack, a++, sizeof dframes, &dframes);
         cl->SetKernelArg(kunpack, a++, sizeof dgrey[0], &dgrey[0]);
-        size_t gsz[3] = {static_cast<size_t>(width / 4), static_cast<size_t>(height / 2), static_cast<size_t>(count)};
+        size_t gsz[2] = {static_cast<size_t>(width / 4), static_cast<size_t>(height / 2)};
         cl_event ev = nullptr;
-        if ((e = cl->EnqueueNDRangeKernel(g->q, kunpack, 3, nullptr, gsz, nullptr, 0, nullptr, &ev)) != CL_SUCCESS)
+        if ((e = cl->EnqueueNDRangeKernel(g->q, kunpack, 2, nullptr, gsz, nullptr, 0, nullptr, &ev)) != CL_SUCCESS)
             return fail("unpack kernel");
         sc.events.push_back(ev);
     }
@@ -1005,7 +1109,10 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
         sc.events.push_back(ev);
     }
 
-    sc.release(dpacked);   // freed once the unpack has run (~10 ms, while the GPU works)
+    // Released once the unpack has run: an upload buffer (~10 ms, while the GPU works) or the imports.
+    for (int z = 0; z < count; z++) {
+        if (z == 0 || packed[z] != packed[z - 1]) sc.release(packed[z]);
+    }
     // 3. The reference: the sharpest of the newest 3 unless given, as in merge.cpp.
     int ref = p.ref;
     if (ref < 0 || ref >= count) {
@@ -1048,28 +1155,10 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
     double t2 = now_ms();
     st.gray_ms = t2 - t1;
 
-    // 4. Alignment, coarse to fine.
-    cl_mem dfield[kLevels];
-    int lnx[kLevels], lny[kLevels];
-    for (int l = 0; l < kLevels; l++) {
-        lnx[l] = tiles_for(lw[l]);
-        lny[l] = tiles_for(lh[l]);
-        dfield[l] = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, static_cast<size_t>(count) * lnx[l] * lny[l] * 4,
-                                            nullptr, &e));
-        if (!dfield[l]) return fail("field buffer");
-    }
-    // Each level's best candidates and their distances, and the search rows' results, sized for the
-    // largest level.
-    size_t max_tiles = 0, max_rows = 0;
-    for (int l = 0; l < kLevels; l++) {
-        const size_t n = static_cast<size_t>(count) * lnx[l] * lny[l];
-        max_tiles = std::max(max_tiles, n);
-        max_rows = std::max(max_rows, n * (2 * kRadius[l] + 1));
-    }
-    cl_mem dcbest = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, 3 * max_tiles * 4, nullptr, &e));
-    cl_mem dcdist = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, 3 * max_tiles * 8, nullptr, &e));
-    cl_mem drows = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, max_rows * 8, nullptr, &e));
-    if (!dcbest || !dcdist || !drows) return fail("candidate buffer");
+    // 4. Alignment, coarse to fine: per level the best candidates and their distances, the search
+    // rows' results and the field.
+    cl_mem* dfield = ws->field;
+    cl_mem dcbest = ws->cbest, dcdist = ws->cdist, drows = ws->rows;
     const size_t align_first = sc.events.size();
     for (int l = kLevels - 1; l >= 0; l--) {
         const bool top = l == kLevels - 1;
@@ -1154,18 +1243,14 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
         st.mean_shift[z] = 2 * sum / ntiles;   // grey pixels are 2 raw pixels
     }
     if (p.stats) st.offsets = std::move(offs);
-    for (int l = 1; l < kLevels; l++) {
-        sc.release(dgrey[l]);
-        sc.release(dfield[l]);
-    }
-    sc.release(dgrey[0]);
 
     // 5. The merge, on the frames and offsets already on the GPU.
-    if (!merge_on_gpu_locked(g, sc, kmerge, dframes, dfield[0], width, height, meta, count, ref, lnx[0], lny[0], p,
-                             out, &st, err))
+    if (!merge_on_gpu_locked(g, sc, kmerge, dframes, dfield[0], ws->out, width, height, meta, count, ref, lnx[0],
+                             lny[0], p, out, &st, err))
         return false;
     st.merge_ms = now_ms() - t3;
     st.gpu = st.gpu_align = true;
+    st.gpu_import = import;
     *stats = st;
     return true;
 }

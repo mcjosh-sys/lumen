@@ -11,6 +11,7 @@
 #include "dng.h"
 #include "lumen_core.h"
 #include "merge_cl.h"
+#include "pool.h"
 
 namespace lumen {
 
@@ -55,6 +56,28 @@ bool merge_frames(const Burst& b, const std::vector<std::vector<uint16_t>>& raw,
     for (int k = 0; k < n; k++) in[k].raw = raw[k].data();
     if (!merge_bayer(b.width, b.height, in.data(), n, mp, run->out.data(), &run->stats)) return false;
     run->ref = first + run->stats.ref;
+    return true;
+}
+
+bool merge_ahb_gpu(const Burst& b, const std::vector<AHardwareBuffer*>& ahb, int first, MergeParams mp,
+                   MergeRun* run, std::string* err) {
+    int n = static_cast<int>(ahb.size());
+    if (n < 1 || first < 0 || first + n > b.count) {
+        *err = "bad frame range";
+        return false;
+    }
+    std::vector<MergeInput> in = merge_inputs(b, first, n, &mp, run);
+    PackedFrames pf;
+    pf.width = b.width;
+    pf.height = b.height;
+    pf.row_stride = b.row_stride;
+    pf.raw10 = b.raw10;
+    pf.ahb = ahb;
+    MergeStats st;
+    if (!merge_packed_gpu(pf, in.data(), n, mp, run->out.data(), &st, err)) return false;
+    run->stats = std::move(st);
+    run->ref = first + run->stats.ref;
+    run->unpack_ms = 0;
     return true;
 }
 
@@ -120,11 +143,13 @@ char* dup(const std::string& s) {
 
 }  // namespace
 
-extern "C" LUMEN_API char* lumen_merge_warmup(void) {
+extern "C" LUMEN_API char* lumen_merge_warmup(int width, int height, int count) {
     std::string info;
-    bool ok = merge_gpu_warmup(&info);
+    bool ok = merge_gpu_warmup(width, height, count, &info);
     return dup((ok ? "ok: " : "error: ") + info);
 }
+
+extern "C" LUMEN_API void lumen_merge_release(void) { merge_gpu_release(); }
 
 extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const char* manifest, size_t manifest_len,
                                            const char* path, const char* software, int threads, int flags) {
@@ -132,23 +157,38 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
     Burst b;
     std::string err;
     if (!parse_manifest(manifest, manifest_len, count, &b, &err)) return dup("error: " + err);
-    // The pool buffers stay locked (readable) for the whole merge.
-    std::vector<const uint8_t*> packed(count);
-    for (int i = 0; i < count; i++) {
-        packed[i] = static_cast<const uint8_t*>(lumen_pool_lock(pool, i));
-        if (!packed[i]) {
-            for (int k = 0; k < i; k++) lumen_pool_unlock(pool, k);
-            return dup("error: can't lock pool buffer " + std::to_string(i));
-        }
-    }
-    double t1 = now_ms();
     MergeParams mp;
     mp.threads = threads;
     mp.gpu = (flags & LUMEN_MERGE_CPU) == 0;
     MergeRun run;
-    bool merged = merge_packed(b, packed, 0, mp, lumen_pool_gpu(pool) != 0, &run);
-    for (int i = 0; i < count; i++) lumen_pool_unlock(pool, i);
-    if (!merged) return dup("error: merge failed");
+    bool merged = false;
+    std::string import_error;
+    double t1 = now_ms();
+    if (mp.gpu && lumen_pool_bytes(pool) >= static_cast<size_t>(b.row_stride) * b.height) {
+        // The GPU reads the pool buffers in place: no lock, no copy.
+        std::vector<AHardwareBuffer*> ahb(count);
+        for (int i = 0; i < count; i++) ahb[i] = pool_buffer(pool, i);
+        merged = merge_ahb_gpu(b, ahb, 0, mp, &run, &import_error);
+    }
+    if (!merged) {
+        // Otherwise the CPU reads them: locked for the whole merge.
+        std::vector<const uint8_t*> packed(count);
+        for (int i = 0; i < count; i++) {
+            packed[i] = static_cast<const uint8_t*>(lumen_pool_lock(pool, i));
+            if (!packed[i]) {
+                for (int k = 0; k < i; k++) lumen_pool_unlock(pool, k);
+                return dup("error: can't lock pool buffer " + std::to_string(i));
+            }
+        }
+        t1 = now_ms();
+        merged = merge_packed(b, packed, 0, mp, lumen_pool_gpu(pool) != 0, &run);
+        for (int i = 0; i < count; i++) lumen_pool_unlock(pool, i);
+        if (!merged) return dup("error: merge failed");
+        if (!import_error.empty()) {
+            std::string& e = run.stats.gpu_error;
+            e = "pool import: " + import_error + (e.empty() ? "" : "; " + e);
+        }
+    }
     double t2 = now_ms();
     DngOptions o;
     o.frames_merged = count;
@@ -160,15 +200,21 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
     std::string report;
     if (st.gpu_align) {
         snprintf(buf, sizeof buf,
-                 "ok: %d frames, reference %d; lock %.0f ms, merge %.0f ms all on the GPU (upload %.0f, unpack %.0f, "
+                 "ok: %d frames, reference %d; %s %.0f ms, merge %.0f ms all on the GPU (%s %.0f, unpack %.0f, "
                  "align %.0f, merge %.0f), DNG %.0f ms; GPU align kernels %.0f ms, merge kernels %.0f ms, read %.0f ms",
-                 count, run.ref, t1 - t0, t2 - t1, st.gpu_upload_ms, st.gray_ms, st.align_ms, st.merge_ms, t3 - t2,
+                 count, run.ref, st.gpu_import ? "manifest" : "manifest + lock", t1 - t0, t2 - t1,
+                 st.gpu_import ? "import" : "upload", st.gpu_upload_ms, st.gray_ms, st.align_ms, st.merge_ms, t3 - t2,
                  st.gpu_align_ms, st.gpu_kernel_ms, st.gpu_read_ms);
         report = buf;
         if (st.gpu_build_ms > 0) {
             snprintf(buf, sizeof buf, ", build %.0f ms", st.gpu_build_ms);
             report += buf;
         }
+        if (st.gpu_alloc_ms > 0) {
+            snprintf(buf, sizeof buf, ", buffers made %.0f ms", st.gpu_alloc_ms);
+            report += buf;
+        }
+        if (!import_error.empty()) report += "; pool import failed: " + import_error;
         return dup(report);
     }
     snprintf(buf, sizeof buf,

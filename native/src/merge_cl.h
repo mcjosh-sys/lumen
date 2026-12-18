@@ -12,6 +12,8 @@
 
 #include "merge.h"
 
+typedef struct AHardwareBuffer AHardwareBuffer;
+
 namespace lumen {
 
 // Merges frames[0..count-1] (width x height Bayer) into out with ref as the reference.
@@ -24,11 +26,14 @@ bool merge_tiles_gpu(int width, int height, const MergeInput* frames, int count,
                      const int16_t* offsets, int nx, int ny, const MergeParams& p, float* out,
                      MergeStats* stats, std::string* err);
 
-// Packed camera frames: RAW10 (4 pixels in 5 bytes) or RAW16, row_stride bytes per row.
+// Packed camera frames: RAW10 (4 pixels in 5 bytes) or RAW16, row_stride bytes per row, either in
+// memory the CPU reads (data, copied to the GPU) or in AHardwareBuffers the GPU imports without a
+// copy (ahb, at least row_stride x height bytes each, not written during the merge).
 struct PackedFrames {
     int width = 0, height = 0, row_stride = 0;
     bool raw10 = true;
-    std::vector<const uint8_t*> data;   // one per frame
+    std::vector<const uint8_t*> data;   // one per frame, or empty with ahb
+    std::vector<AHardwareBuffer*> ahb;  // one per frame, or empty with data
 };
 
 // merge_bayer (merge.h) on packed frames, entirely on the GPU. meta gives each frame's black levels
@@ -39,8 +44,12 @@ bool merge_packed_gpu(const PackedFrames& frames, const MergeInput* meta, int co
                       float* out, MergeStats* stats, std::string* err);
 
 // Sets up OpenCL and builds the merge kernel without statistics and the alignment kernels ahead of
-// the first merge. Returns
-// false with the reason in *info, or true with the build time and kernel resources.
-bool merge_gpu_warmup(std::string* info);
+// the first merge; with sizes, also makes merge_packed_gpu's buffers for count frames of width x
+// height, which it keeps between merges until merge_gpu_release. Returns false with the reason in
+// *info, or true with the build time, kernel resources and workspace size.
+bool merge_gpu_warmup(int width, int height, int count, std::string* info);
+
+// Frees merge_packed_gpu's buffers (they are made again on the next merge).
+void merge_gpu_release();
 
 }  // namespace lumen

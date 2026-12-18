@@ -767,3 +767,56 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
 - Next: stop allocating per shot. Options: keep the GPU buffers between shots, have the merge read
   the packed frames (no 192 MB unpacked copy), or import the pool's AHardwareBuffers without a copy.
   A program binary cache would shorten the warm-up. Hot pixels (3.10).
+
+## 3.3: no GPU buffers per shot (2026-12-18, `lumen-cli mergecheck --pool`, harness `exp/merge-gpu.txt`)
+- Two changes take buffer creation and copies out of the shot:
+  - **Pool import.** Merge mode hands the pool's AHardwareBuffers to OpenCL
+    (`cl_qcom_android_ahardwarebuffer_host_ptr`), so the unpack kernel reads the packed frames
+    where the ring copied them. There is no CPU lock and no upload. The ring doesn't write the pool
+    while a merge runs: a press during a merge is skipped.
+  - **A kept workspace.** The pipeline's GPU buffers (frames, grey pyramid, candidates, search
+    rows, offset fields and output: 316 MB for 8 frames of 12MP) are made once and reused. Merge
+    mode makes them at the ring's warm-up (`lumen_merge_warmup(width, height, count)`) and frees
+    them when the ring closes (`lumen_merge_release`). A larger burst or another frame size
+    remakes them.
+
+  If the import fails, the pool buffers are locked and the upload path of the section above runs.
+  The report then ends with `pool import failed: ...`. `lumen-cli mergecheck --pool` (CPU-only
+  pool) and `--pool-gpu` (GPU-usable pool) copy a burst into a pool and run the import path.
+- Import on the Adreno 660, CPU-only BLOB AHardwareBuffers as the ring allocates them:
+  - the host cache policy must be set: 0 fails with `CL_INVALID_VALUE`, while write-back,
+    uncached and IO-coherent all work (IO-coherent is used);
+  - an import takes 0.3–0.5 ms and a release ~0.1 ms per 15 MB buffer;
+  - kernels read an imported buffer as fast as a GPU-allocated one;
+  - what the CPU writes through lock and unlock is visible to the next kernel.
+- Correctness: on the six bursts the import path gives the same reference, tile offsets and output
+  as the upload path.
+- `lumen-cli` timings with a pool, camera idle, after the first run: 795–843 ms in all, against
+  0.95–1.05 s before.
+  - import: 3 ms;
+  - unpack, pyramid and reference: 28–31 ms, against 114–130 ms;
+  - alignment ~363 ms, merge kernels ~365 ms (with statistics), as before.
+
+  The first run makes the workspace in 231 ms.
+- In the app, the merge job from manifest to written DNG (the log's `total`; the earlier `lock`
+  included the manifest). New build: 6 shots over three 30 s sessions. Before: the 5 shots of the
+  section above.
+
+  | Build | Total | Manifest (+ lock) | Frames to GPU | Unpack + pyramid | Align | Merge step | DNG |
+  |---|---|---|---|---|---|---|---|
+  | before | 1.06–1.75 s | 20–59 ms | upload 44–308 ms | 155–551 ms | 360–404 ms | 353–439 ms | 22–61 ms |
+  | now | 0.95–1.23 s | 29–72 ms | import 5–40 ms | 36–51 ms | 366–408 ms (kernels 364–406) | 343–448 ms (kernels 329–356) | 72–136 ms |
+
+  - The first shot of a session is no longer the slow one: 1228, 1029 and 1001 ms against 951,
+    970 and 960 ms for the second. The slowest (session 1) also had a slow read back, 89 ms
+    against 7–8 ms.
+  - Writing the DNG took longer than before (72–136 ms against 22–61 ms). Not looked into yet.
+- Warm-up and ring drops (`ring.seconds = 30`, presses at ~5 s and ~17 s):
+  - pool allocation 25–352 ms, then the warm-up in 642–1363 ms, of which the workspace takes
+    81–274 ms;
+  - drops at the start: 4 in the first session (pool 352 ms, workspace 274 ms, under memory
+    pressure), none in the other two;
+  - drops in 30 s: 5, 2 and 2, against 2 before.
+- Merge mode now holds 316 MB of GPU memory next to the 120 MB pool for as long as it runs.
+- Next: the kernels are now ~0.7 s of the ~1 s job (alignment ~375 ms, merge ~330 ms), so they
+  are the target. A program binary cache would shorten the warm-up. Hot pixels (3.10).

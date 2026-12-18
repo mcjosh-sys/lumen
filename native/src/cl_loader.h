@@ -15,6 +15,25 @@
 #define CL_PRIORITY_HINT_LOW_QCOM 0x40CC
 #endif
 
+// cl_qcom_ext_host_ptr and _iocoherent (in the Khronos cl_ext.h) and
+// cl_qcom_android_ahardwarebuffer_host_ptr (Qualcomm's cl_ext_qcom.h):
+// clCreateBuffer(CL_MEM_USE_HOST_PTR | CL_MEM_EXT_HOST_PTR_QCOM) on a ClAhbHostPtr imports an
+// AHardwareBuffer without a copy. A host cache policy is required (0 gives CL_INVALID_VALUE).
+#ifndef CL_MEM_EXT_HOST_PTR_QCOM
+#define CL_MEM_EXT_HOST_PTR_QCOM (1 << 29)
+#endif
+#ifndef CL_MEM_HOST_IOCOHERENT_QCOM
+#define CL_MEM_HOST_IOCOHERENT_QCOM 0x40A9
+#endif
+#ifndef CL_MEM_ANDROID_AHARDWAREBUFFER_HOST_PTR_QCOM
+#define CL_MEM_ANDROID_AHARDWAREBUFFER_HOST_PTR_QCOM 0x4119
+#endif
+struct ClAhbHostPtr {
+    cl_uint allocation_type;     // CL_MEM_ANDROID_AHARDWAREBUFFER_HOST_PTR_QCOM
+    cl_uint host_cache_policy;   // CL_MEM_HOST_*_QCOM
+    void* ahb;                   // AHardwareBuffer*
+};
+
 struct ClApi {
     decltype(&clGetPlatformIDs) GetPlatformIDs;
     decltype(&clGetPlatformInfo) GetPlatformInfo;
