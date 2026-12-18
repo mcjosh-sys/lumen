@@ -576,4 +576,44 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
     harmless for the merge but wastes search; a gyro prior and a flatness test would fix it.
   - Speed: OpenCL port (3.3).
   - The development render has no tone mapping, sharpening or real demosaic (4.2–4.4).
-  - No in-app merge yet.
+  - No in-app merge yet (done the same day, see the next section).
+
+## 4.9 v0 and Merge mode: a merged DNG from the shutter (2026-12-18, harness `mshot.sh`)
+- Merge mode (mode bar "Merge", main camera): the RAW10 ring (hold 8, maxImages 13) with the lens
+  shading map on and `ring.merge = on`. Each shutter press saves the normal HAL JPEG and copies the
+  8 held frames into the pool; the io thread then merges them (`lumen_merge_dng`, the same code as
+  `lumen-cli merge`) and saves `LUMEN_<stamp>_MERGE.dng` (24 MB) in DCIM/Lumen. Toasts show
+  "Merging 8 frames…" and "Merged DNG saved (8 frames, x s)". A press during a merge is skipped
+  with a notice; the JPEG is still taken.
+- DNG writer (`native/src/dng.cpp`; also `lumen-cli dng <burst.lbf> <out.dng> [--single i]`):
+  - 16-bit CFA (GBRG): merged value × 16 + 1024, so the merge's extra precision survives; black
+    1024, white 1024 + 959 × 16.
+  - ColorMatrix, ForwardMatrix and CameraCalibration from the characteristics, AsShotNeutral from
+    the frame's WB gains, BaselineExposure = log2(post-RAW boost), orientation and EXIF tags.
+  - The lens shading map goes into OpcodeList2 as four GainMaps, one per Bayer phase (as
+    DngCreator does). NoiseProfile is the frame's profile divided by the frame count.
+  - Android's platform DNG decoder (Skia's RAW codec on the Adobe DNG SDK; `DevCheck dng` runs it
+    under app_process) decodes the merged and single-frame files with the right colour and
+    brightness and no vignetting.
+- In-app time, first build: 7.8–8.4 s from press to saved file (unpack 1.35–1.8 s, merge
+  5.9–7.0 s). Two causes found:
+  - The pool's AHardwareBuffers had GPU data usage, which makes them uncached for the CPU.
+    `lumen-cli pool` on both kinds:
+
+    | 8 × 15 MB | CPU + GPU data | CPU only |
+    |---|---|---|
+    | copy in | 6.0–8.3 GB/s | 3.9–9.3 GB/s |
+    | read back | 0.9–1.3 GB/s | 7.7–11.2 GB/s |
+    | write to files (fsync each) | 251 MB/s | 398 MB/s |
+
+    The pool is now CPU-only unless `ring.gpu = on` (for the OpenCL merge); a GPU-usable pool is
+    bulk-copied out before unpacking. Unpack: 1.35 s → 0.44 s.
+  - The io thread ran at `THREAD_PRIORITY_BACKGROUND`, which puts it, and the merge's worker
+    threads that inherit it, in the background cpuset: cores 0–3, the 1.8 GHz little cores (big
+    cores 2.42 GHz, prime 2.84 GHz). At nice 4 it stays in top-app: unpack 168–185 ms.
+- In-app time now: 5.1–7.4 s (merge 4.9–7.2 s, DNG write 30–90 ms). The same merge in `lumen-cli`
+  takes 2.5–3.3 s with the camera idle but 4.6–5.3 s (align 1.2 s) while Lumen streams the ring:
+  the running camera roughly halves CPU merge speed, and the HAL's own still capture overlaps the
+  merge. The OpenCL merge (3.3) is the fix.
+- Open: hot pixels (3.10); the ring report stops at the press (`ring.seconds = 0`), so frame drops
+  during a merge are not measured yet.
