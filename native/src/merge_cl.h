@@ -52,4 +52,9 @@ bool merge_gpu_warmup(int width, int height, int count, std::string* info);
 // Frees merge_packed_gpu's buffers (they are made again on the next merge).
 void merge_gpu_release();
 
+// Keeps compiled GPU programs in dir (made if missing), keyed by their source, build options,
+// device and driver: a later process loads them in a few ms instead of compiling (~1 s for all).
+// Null or empty: no cache. Applies to programs not yet built in this process.
+void merge_gpu_cache(const char* dir);
+
 }  // namespace lumen

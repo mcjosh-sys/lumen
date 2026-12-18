@@ -1,10 +1,15 @@
 #include "merge_cl.h"
 
+#include <ctype.h>
+#include <dirent.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <mutex>
@@ -138,10 +143,20 @@ void merge_tiles(__global const ushort* frames, int width, int height, int count
         const int yy = clamp(y0 + r, 0, ph - 1);
         __global const ushort* row = frames + ref * npx + (size_t)(2 * yy + py) * width + px;
         float sum = 0;
+        if (x0 >= 0 && x0 + 15 < pw) {
+            // Inside the frame: two vector loads, as for the other frames below (~10 ms faster).
+            __global const ushort* p_ = row + 2 * x0;
+            const float8 ra = (convert_float8(vload16(0, p_).even) - blk) * sc;
+            const float8 rb = (convert_float8(vload16(0, p_ + 16).even) - blk) * sc;
+            const float8 xa = ra * kWinLo, xb = rb * kWinHi;
+#define REF_VROW(n) sum += ra.s##n + rb.s##n; v##n = ((xa.s##n + sgn * xb.s##n) * wy) * tw##n;
+            R8(REF_VROW)
+        } else {
 #define REFVAL(K) (((float)row[2 * clamp(x0 + (K), 0, pw - 1)] - blk) * sc)
 #define REF_ROW(n) { float a_ = REFVAL(n), b_ = REFVAL(n + 8); sum += a_ + b_; \
                      v##n = ((a_ * kWin[n] + sgn * (b_ * kWin[n + 8])) * wy) * tw##n; }
-        R8(REF_ROW)
+            R8(REF_ROW)
+        }
         FFT8(v);
         R8(ROW_TO_BUF)
         red[lid] = h ? 0.f : sum;
@@ -222,6 +237,25 @@ void merge_tiles(__global const ushort* frames, int width, int height, int count
     return s;
 }
 
+// The best of tile t's three candidates (align_cand_*): the first of the lowest, as merge.cpp.
+// plane: tiles per candidate (count x ny x nx). In both alignment programs.
+const char* kBestCand = R"CLC(
+void best_cand(__global const short2* cbest, __global const ulong* cdist, size_t t, size_t plane, short2* c,
+               ulong* d) {
+    short2 bc = cbest[t];
+    ulong bd = cdist[t];
+    for (int k = 1; k < 3; k++) {
+        const ulong dk = cdist[k * plane + t];
+        if (dk < bd) {
+            bd = dk;
+            bc = cbest[k * plane + t];
+        }
+    }
+    *c = bc;
+    *d = bd;
+}
+)CLC";
+
 // The packed-frame pipeline ahead of the merge: unpack, grey pyramid, reference choice and tile
 // alignment, all reproducing merge.cpp's CPU code exactly (integer arithmetic, no contraction), so
 // the GPU alignment gives the same offsets.
@@ -298,23 +332,6 @@ void sharpness(__global const ushort* grey, int w, int h, int z0, __global ulong
         partial[(get_global_id(2) * get_num_groups(1) + get_group_id(1)) * get_num_groups(0) + get_group_id(0)] = red[0];
 }
 
-// The best of tile t's three candidates (align_cand_*): the first of the lowest, as merge.cpp.
-// plane: tiles per candidate (count x ny x nx).
-void best_cand(__global const short2* cbest, __global const ulong* cdist, size_t t, size_t plane, short2* c,
-               ulong* d) {
-    short2 bc = cbest[t];
-    ulong bd = cdist[t];
-    for (int k = 1; k < 3; k++) {
-        const ulong dk = cdist[k * plane + t];
-        if (dk < bd) {
-            bd = dk;
-            bc = cbest[k * plane + t];
-        }
-    }
-    *c = bc;
-    *d = bd;
-}
-
 // The end of merge.cpp's align_level(): the lowest of the 2r + 1 search rows (align_search_*), the
 // first in row-major order among equals, replaces the best candidate if it is lower.
 __kernel void align_pick(int ref, int r, __global const short2* cbest, __global const ulong* cdist,
@@ -355,37 +372,28 @@ __kernel void check_mul24(__global const uint* in, __global uint* out) {
 // memory. Reference rows are aligned 16-byte loads when vec (width a multiple of 8); outside the
 // image, coordinates are clamped as merge.cpp's Img::at.
 
-// Inside a loop over py: declares and loads the rows at R (x0, y0 + py) and A (ax, ay + py). With
-// vec the reference row is two aligned 16-byte loads. chunked: so is the alternate's, as aligned
-// chunks from ax & ~7 shifted by ax & 7 with 3 rounds of selects (the shift is the same for every
-// row): that saves time where there are few sums per load (align_cand: 64 -> 52 ms at level 0),
-// but costs more in registers than it saves in the search (130 -> 217 ms).
-void emit_rows(std::string& s, int n, bool chunked) {
+// Inside a loop over py: declares and loads the rows at R (x0, y0 + py) and A (ax, ay + py) for
+// the candidate kernels. With vec and room to the right, both are aligned 16-byte loads: the
+// alternate's as chunks from ax & ~7, shifted by ax & 7 with 3 rounds of selects (the shift is the
+// same for every row), which beats scalar loads where there are few sums per load (64 -> 52 ms at
+// level 0) but costs more in registers than it saves in the search (130 -> 217 ms).
+void emit_rows(std::string& s, int n) {
     const int chunks = (n + 7 + 7) / 8;
     s += "        int ";
     for (int k = 0; k < 16; k++) appendf(s, "r%d%s", k, k < 15 ? ", " : ";\n");
     s += "        int ";
     for (int k = 0; k < n; k++) appendf(s, "b%d%s", k, k < n - 1 ? ", " : ";\n");
-    if (chunked) {
-        appendf(s, "        if (inside && vec && (ax & ~7) + %d <= w) {\n", 8 * chunks);
-        s += "            __global const ushort8* rr = (__global const ushort8*)(R + (y0 + py) * w + x0);\n"
-             "            __global const ushort8* ar = (__global const ushort8*)(A + (ay + py) * w + (ax & ~7));\n"
-             "            const ushort8 v0 = rr[0], v1 = rr[1];\n";
-        for (int k = 0; k < 16; k++) appendf(s, "            r%d = v%d.s%d;\n", k, k / 8, k % 8);
-        for (int c = 0; c < chunks; c++) appendf(s, "            const ushort8 c%d = ar[%d];\n", c, c);
-        const int nx = 8 * chunks;
-        for (int k = 0; k < nx - 1; k++)
-            appendf(s, "            const int y%d = m1 ? c%d.s%d : c%d.s%d;\n", k, (k + 1) / 8, (k + 1) % 8, k / 8, k % 8);
-        for (int k = 0; k < nx - 3; k++) appendf(s, "            const int z%d = m2 ? y%d : y%d;\n", k, k + 2, k);
-        for (int k = 0; k < n; k++) appendf(s, "            b%d = m4 ? z%d : z%d;\n", k, k + 4, k);
-    } else {
-        s += "        if (inside && vec) {\n"
-             "            __global const ushort8* rr = (__global const ushort8*)(R + (y0 + py) * w + x0);\n"
-             "            __global const ushort* ar = A + (ay + py) * w + ax;\n"
-             "            const ushort8 v0 = rr[0], v1 = rr[1];\n";
-        for (int k = 0; k < 16; k++) appendf(s, "            r%d = v%d.s%d;\n", k, k / 8, k % 8);
-        for (int k = 0; k < n; k++) appendf(s, "            b%d = ar[%d];\n", k, k);
-    }
+    appendf(s, "        if (inside && vec && (ax & ~7) + %d <= w) {\n", 8 * chunks);
+    s += "            __global const ushort8* rr = (__global const ushort8*)(R + (y0 + py) * w + x0);\n"
+         "            __global const ushort8* ar = (__global const ushort8*)(A + (ay + py) * w + (ax & ~7));\n"
+         "            const ushort8 v0 = rr[0], v1 = rr[1];\n";
+    for (int k = 0; k < 16; k++) appendf(s, "            r%d = v%d.s%d;\n", k, k / 8, k % 8);
+    for (int c = 0; c < chunks; c++) appendf(s, "            const ushort8 c%d = ar[%d];\n", c, c);
+    const int nx = 8 * chunks;
+    for (int k = 0; k < nx - 1; k++)
+        appendf(s, "            const int y%d = m1 ? c%d.s%d : c%d.s%d;\n", k, (k + 1) / 8, (k + 1) % 8, k / 8, k % 8);
+    for (int k = 0; k < nx - 3; k++) appendf(s, "            const int z%d = m2 ? y%d : y%d;\n", k, k + 2, k);
+    for (int k = 0; k < n; k++) appendf(s, "            b%d = m4 ? z%d : z%d;\n", k, k + 4, k);
     s += "        } else if (inside) {\n"
          "            __global const ushort* rr = R + (y0 + py) * w + x0;\n"
          "            __global const ushort* ar = A + (ay + py) * w + ax;\n";
@@ -405,7 +413,8 @@ void emit_shift(std::string& s) {
 }
 
 // Adds one row's terms for the shifts 0 .. n - 1 of the alternate row to s0 .. s<n-1>: |d| (uint
-// sums: at most 256 x 65535) or d^2 (ulong sums).
+// sums: at most 256 x 65535) or d^2 (ulong sums, or uint where no value exceeds 4095: see
+// kNarrowMax).
 void emit_sums(std::string& s, int n, bool l1) {
     for (int q = 0; q < n; q++) {
         if (l1) {
@@ -422,12 +431,13 @@ void emit_sums(std::string& s, int n, bool l1) {
 // (i, j, 3z + k) measures candidate k of tile (i, j) of frame z, from the coarser level's offsets
 // (the nearest coarse tile and its next neighbours in x and y, scaled by f), into cbest and cdist
 // [k][z][j][i]. At the coarsest level (cnx = 0) the only candidate is (0, 0). A repeated candidate
-// gets ULONG_MAX: it has its first copy's distance, so it can't win (strict <) either way.
-std::string cand_source(bool l1) {
+// gets ULONG_MAX: it has its first copy's distance, so it can't win (strict <) either way. narrow:
+// L2 sums in 32 bits (_u).
+std::string cand_source(bool l1, bool narrow) {
     std::string s;
-    appendf(s, "__kernel void align_cand_%s(__global const ushort* grey, int w, int h, int ref, int vec,\n"
+    appendf(s, "__kernel void align_cand_%s%s(__global const ushort* grey, int w, int h, int ref, int vec,\n"
                "        __global const short2* coarse, int cnx, int cny, int f, int nx, int ny, int count,\n"
-               "        __global short2* cbest, __global ulong* cdist) {\n", l1 ? "l1" : "l2");
+               "        __global short2* cbest, __global ulong* cdist) {\n", l1 ? "l1" : "l2", narrow ? "_u" : "");
     s += "    const int i = get_global_id(0), j = get_global_id(1), z = get_global_id(2) / 3, k = get_global_id(2) % 3;\n"
          "    const size_t plane = (size_t)count * ny * nx, t = ((size_t)z * ny + j) * nx + i, o = k * plane + t;\n"
          "    if (i >= nx || z == ref) return;\n"
@@ -456,10 +466,10 @@ std::string cand_source(bool l1) {
          "    const bool inside = x0 >= 0 && y0 >= 0 && x0 + 16 <= w && y0 + 16 <= h && ax >= 0 && ay >= 0\n"
          "                        && ax + 16 <= w && ay + 16 <= h;\n";
     emit_shift(s);
-    appendf(s, "    %s s0 = 0;\n", l1 ? "uint" : "ulong");
+    appendf(s, "    %s s0 = 0;\n", l1 || narrow ? "uint" : "ulong");
     s += "    #pragma unroll 1\n"
          "    for (int py = 0; py < 16; py++) {\n";
-    emit_rows(s, 16, true);
+    emit_rows(s, 16);
     emit_sums(s, 1, l1);
     s += "    }\n"
          "    cdist[o] = s0;\n"
@@ -468,20 +478,26 @@ std::string cand_source(bool l1) {
 }
 
 // The search of merge.cpp's align_level(), +-r around each tile's best candidate, as
-// align_search_l1_r<r> or align_search_l2_r<r>. Work item (i, j * (2r + 1) + qy, z) sums the
-// 2r + 1 positions of search row qy for tile (i, j) of frame z: a wave's lanes are neighbouring
-// tiles of one tile row, so their loads share cache lines. Writes the row's lowest distance, the
-// first among equals and skipping the centre (the candidate itself), as (d << 8) | qx to
-// rows[qy][z][j][i]; align_pick takes the lowest of the rows.
-std::string search_source(int r, bool l1) {
-    const int side = 2 * r + 1;
+// align_search_l1_r<r> or align_search_l2_r<r> (_u: narrow, L2 sums in 32 bits). Work item
+// (i, j * (2r + 1) / qb + band, z) sums the positions of search rows band * qb .. band * qb + qb - 1
+// for tile (i, j) of frame z: a wave's lanes are neighbouring tiles of one tile row, so their loads
+// share cache lines. The item walks the 15 + qb alternate rows its search rows use, loading each
+// once, and adds each to every search row whose reference row it meets. Writes each search row's
+// lowest distance, the first among equals and skipping the centre (the candidate itself), as
+// (d << 8) | qx to rows[qy][z][j][i]; align_pick takes the lowest of the rows. On the Adreno 660
+// all 5 rows in one item suit the L1 search (level 0: 142 -> 83 ms) and one row per item the L2
+// search (3 rows: 125 -> 234 ms with ulong sums, 80 -> 116 ms with uint).
+std::string search_source(int r, bool l1, int qb, bool narrow) {
+    const int side = 2 * r + 1, n = 16 + 2 * r, bands = side / qb;
+    const char* acc = l1 || narrow ? "uint" : "ulong";
     std::string s;
     appendf(s, "__kernel __attribute__((reqd_work_group_size(64, 1, 1)))\n"
-               "void align_search_%s_r%d(__global const ushort* grey, int w, int h, int ref, int vec,\n"
+               "void align_search_%s_r%d%s(__global const ushort* grey, int w, int h, int ref, int vec,\n"
                "        __global const short2* cbest, __global const ulong* cdist, int nx, int ny, int count,\n"
                "        __global ulong* rows) {\n",
-            l1 ? "l1" : "l2", r);
-    appendf(s, "    const int i = get_global_id(0), j = get_global_id(1) / %d, qy = get_global_id(1) %% %d;\n", side, side);
+            l1 ? "l1" : "l2", r, narrow ? "_u" : "");
+    appendf(s, "    const int i = get_global_id(0), j = get_global_id(1) / %d, qy0 = get_global_id(1) %% %d * %d;\n",
+            bands, bands, qb);
     s += "    const int z = get_global_id(2);\n"
          "    if (i >= nx || z == ref) return;\n"
          "    const size_t plane = (size_t)count * ny * nx, t = ((size_t)z * ny + j) * nx + i;\n"
@@ -491,24 +507,61 @@ std::string search_source(int r, bool l1) {
          "    ulong cd;\n"
          "    best_cand(cbest, cdist, t, plane, &c, &cd);\n"
          "    const int x0 = i * 8 - 8, y0 = j * 8 - 8;\n";
-    appendf(s, "    const int ax = x0 + c.x - %d, ay = y0 + c.y + qy - %d;\n", r, r);
-    appendf(s, "    const bool inside = x0 >= 0 && y0 >= 0 && x0 + 16 <= w && y0 + 16 <= h && ax >= 0 && ay >= 0\n"
-               "                        && ax + %d <= w && ay + 16 <= h;\n", 16 + 2 * r);
-    for (int q = 0; q < side; q++) appendf(s, "    %s s%d = 0;\n", l1 ? "uint" : "ulong", q);
-    s += "    #pragma unroll 1\n"
-         "    for (int py = 0; py < 16; py++) {\n";
-    emit_rows(s, 16 + 2 * r, false);
-    emit_sums(s, side, l1);
-    s += "    }\n"
-         "    ulong my_d = ULONG_MAX;\n"
-         "    uint my_q = 0;\n";
-    for (int q = 0; q < side; q++) {
-        if (q == r)
-            appendf(s, "    if (qy != %d && s%d < my_d) { my_d = s%d; my_q = %d; }\n", r, q, q, q);
-        else
-            appendf(s, "    if (s%d < my_d) { my_d = s%d; my_q = %d; }\n", q, q, q);
+    appendf(s, "    const int ax = x0 + c.x - %d, ay = y0 + c.y + qy0 - %d;\n", r, r);
+    s += "    const bool rin = x0 >= 0 && y0 >= 0 && x0 + 16 <= w && y0 + 16 <= h;\n";
+    appendf(s, "    const bool ain = ax >= 0 && ay >= 0 && ax + %d <= w && ay + %d <= h;\n", n, 15 + qb);
+    for (int q = 0; q < qb; q++)
+        for (int x = 0; x < side; x++) appendf(s, "    %s s%d_%d = 0;\n", acc, q, x);
+    s += "    int ";
+    for (int k = 0; k < 16; k++) appendf(s, "r%d, ", k);
+    for (int k = 0; k < n; k++) appendf(s, "b%d%s", k, k < n - 1 ? ", " : ";\n");
+    appendf(s, "    #pragma unroll 1\n"
+               "    for (int a = 0; a < %d; a++) {\n", 15 + qb);
+    s += "        if (ain) {\n"
+         "            __global const ushort* ar = A + (ay + a) * w + ax;\n";
+    for (int k = 0; k < n; k++) appendf(s, "            b%d = ar[%d];\n", k, k);
+    s += "        } else {\n"
+         "            __global const ushort* ar = A + clamp(ay + a, 0, h - 1) * w;\n";
+    for (int k = 0; k < n; k++) appendf(s, "            b%d = ar[clamp(ax + %d, 0, w - 1)];\n", k, k);
+    s += "        }\n";
+    for (int q = 0; q < qb; q++) {
+        if (qb > 1) appendf(s, "        if ((uint)(a - %d) < 16u) {\n", q);
+        else s += "        {\n";
+        appendf(s, "            const int py = a - %d;\n", q);
+        s += "            if (rin && vec) {\n"
+             "                __global const ushort8* rr = (__global const ushort8*)(R + (y0 + py) * w + x0);\n"
+             "                const ushort8 v0 = rr[0], v1 = rr[1];\n";
+        for (int k = 0; k < 16; k++) appendf(s, "                r%d = v%d.s%d;\n", k, k / 8, k % 8);
+        s += "            } else if (rin) {\n"
+             "                __global const ushort* rr = R + (y0 + py) * w + x0;\n";
+        for (int k = 0; k < 16; k++) appendf(s, "                r%d = rr[%d];\n", k, k);
+        s += "            } else {\n"
+             "                __global const ushort* rr = R + clamp(y0 + py, 0, h - 1) * w;\n";
+        for (int k = 0; k < 16; k++) appendf(s, "                r%d = rr[clamp(x0 + %d, 0, w - 1)];\n", k, k);
+        s += "            }\n";
+        for (int x = 0; x < side; x++) {
+            if (l1) {
+                appendf(s, "            s%d_%d += ", q, x);
+                for (int k = 0; k < 16; k++) appendf(s, "abs(r%d - b%d)%s", k, k + x, k < 15 ? " + " : ";\n");
+            } else {
+                for (int k = 0; k < 16; k++)
+                    appendf(s, "            { const uint a_ = abs(r%d - b%d); s%d_%d += mul24(a_, a_); }\n", k, k + x, q, x);
+            }
+        }
+        s += "        }\n";
     }
-    s += "    rows[qy * plane + t] = (my_d << 8) | my_q;\n}\n";
+    s += "    }\n";
+    for (int q = 0; q < qb; q++) {
+        appendf(s, "    {\n        ulong my_d = ULONG_MAX;\n        uint my_q = 0;\n");
+        for (int x = 0; x < side; x++) {
+            if (x == r)
+                appendf(s, "        if (qy0 + %d != %d && s%d_%d < my_d) { my_d = s%d_%d; my_q = %d; }\n", q, r, q, x, q, x, x);
+            else
+                appendf(s, "        if (s%d_%d < my_d) { my_d = s%d_%d; my_q = %d; }\n", q, x, q, x, x);
+        }
+        appendf(s, "        rows[(qy0 + %d) * plane + t] = (my_d << 8) | my_q;\n    }\n", q);
+    }
+    s += "}\n";
     return s;
 }
 
@@ -534,7 +587,14 @@ int tiles_for(int n) { return (n + 7) / 8 + 1; }   // as in merge.cpp: 16x16 til
 
 // The alignment pyramid of merge.cpp: level 0 is the 2x2-binned frame, then factors 2, 4, 4.
 // kRadius and the L1 / L2 choice must match the search kernels built (align_program_locked).
+// kRowsPerItem: search rows per work item (search_source's qb), a divisor of 2 * kRadius + 1.
 constexpr int kLevels = 4, kFactor[kLevels] = {1, 2, 4, 4}, kRadius[kLevels] = {2, 4, 4, 4};
+constexpr int kRowsPerItem[kLevels] = {5, 1, 1, 1};
+// L2 sums fit 32 bits when no grey value exceeds this: 256 x 4095^2 < 2^32.
+constexpr double kNarrowMax = 4095;
+const char* const kCandLabel[kLevels] = {"cand 0", "cand 1", "cand 2", "cand 3"};
+const char* const kSearchLabel[kLevels] = {"search 0", "search 1", "search 2", "search 3"};
+const char* const kPickLabel[kLevels] = {"pick 0", "pick 1", "pick 2", "pick 3"};
 
 // Level sizes and tile counts for width x height frames; per frame, the most tiles of any level
 // and the most search rows (tiles x (2r + 1)).
@@ -585,9 +645,11 @@ struct Gpu {
     cl_context ctx = nullptr;
     cl_command_queue q = nullptr;
     std::string error;
-    Program merge_plain, merge_stats, align;
+    Program merge_plain, merge_stats, align, align_wide;
     Workspace ws;
 };
+
+std::string g_cache_dir;   // merge_gpu_cache; under g_mutex
 
 std::mutex g_mutex;
 Gpu* g_gpu = nullptr;
@@ -598,6 +660,7 @@ struct Scope {
     cl_command_queue q;
     std::vector<cl_mem> mems;
     std::vector<cl_event> events;
+    std::vector<const char*> labels;   // per event, for profile()
     ~Scope() {
         cl->Finish(q);
         for (cl_event e : events) cl->ReleaseEvent(e);
@@ -615,6 +678,30 @@ struct Scope {
                 return;
             }
         }
+    }
+    void push(cl_event e, const char* label) {
+        events.push_back(e);
+        labels.resize(events.size() - 1, "");
+        labels.push_back(label);
+    }
+    // With LUMEN_CL_PROFILE set: each label's summed device time and count, to stderr.
+    void profile() const {
+        if (!getenv("LUMEN_CL_PROFILE")) return;
+        std::vector<std::pair<std::string, std::pair<double, int>>> sums;
+        for (size_t i = 0; i < events.size(); i++) {
+            cl_ulong s = 0, f = 0;
+            cl->GetEventProfilingInfo(events[i], CL_PROFILING_COMMAND_START, sizeof s, &s, nullptr);
+            cl->GetEventProfilingInfo(events[i], CL_PROFILING_COMMAND_END, sizeof f, &f, nullptr);
+            const std::string l = i < labels.size() && labels[i][0] ? labels[i] : "?";
+            auto it = std::find_if(sums.begin(), sums.end(), [&](const auto& x) { return x.first == l; });
+            if (it == sums.end()) {
+                sums.push_back({l, {0, 0}});
+                it = sums.end() - 1;
+            }
+            it->second.first += (f - s) / 1e6;
+            it->second.second++;
+        }
+        for (const auto& x : sums) fprintf(stderr, "  %-14s %7.1f ms (%d)\n", x.first.c_str(), x.second.first, x.second.second);
     }
     // Summed device time of the events from index first on.
     double kernel_ms(size_t first) const {
@@ -656,30 +743,117 @@ Gpu* gpu_locked() {
     return g;
 }
 
-// Builds pr once from src with opts and creates the named kernels, each needing at least
-// min_group[k] work items per group; false with the reason in pr->error.
+// FNV-1a over a string, continuing from h.
+uint64_t fnv1a(uint64_t h, const std::string& s) {
+    for (unsigned char c : s) h = (h ^ c) * 0x100000001b3ULL;
+    return (h ^ 0xff) * 0x100000001b3ULL;   // separator
+}
+
+std::string device_string(Gpu* g, cl_device_info what) {
+    size_t n = 0;
+    g->cl->GetDeviceInfo(g->dev, what, 0, nullptr, &n);
+    std::string v(n, '\0');
+    if (n) g->cl->GetDeviceInfo(g->dev, what, n, &v[0], nullptr);
+    return v;
+}
+
+// The cache file of a program: <dir>/<stem>-<hash>.bin, stem being the label with anything but
+// letters and digits as '-'.
+std::string cache_path(Gpu* g, const char* label, const std::string& src, const char* opts, std::string* stem) {
+    stem->clear();
+    for (const char* p = label; *p; p++) *stem += (isalnum(static_cast<unsigned char>(*p)) ? *p : '-');
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (const std::string& part : {src, std::string(opts), device_string(g, CL_DEVICE_NAME),
+                                    device_string(g, CL_DEVICE_VERSION), device_string(g, CL_DRIVER_VERSION)})
+        h = fnv1a(h, part);
+    char name[96];
+    snprintf(name, sizeof name, "%s-%016llx.bin", stem->c_str(), static_cast<unsigned long long>(h));
+    return g_cache_dir + "/" + name;
+}
+
+// A program from the binary at path, built for the device; null if missing or refused.
+cl_program load_cached(Gpu* g, const std::string& path, const char* opts) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return nullptr;
+    std::vector<unsigned char> bin;
+    unsigned char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) bin.insert(bin.end(), buf, buf + n);
+    fclose(f);
+    const ClApi* cl = g->cl;
+    const unsigned char* bp = bin.data();
+    size_t bn = bin.size();
+    cl_int st = CL_SUCCESS, e = CL_SUCCESS;
+    cl_program p = bn ? cl->CreateProgramWithBinary(g->ctx, 1, &g->dev, &bn, &bp, &st, &e) : nullptr;
+    if (p && st == CL_SUCCESS && e == CL_SUCCESS && cl->BuildProgram(p, 1, &g->dev, opts, nullptr, nullptr) == CL_SUCCESS)
+        return p;
+    if (p) cl->ReleaseProgram(p);
+    unlink(path.c_str());   // stale or damaged: rebuilt and saved again
+    return nullptr;
+}
+
+// Writes p's binary to path (through a temporary file) and removes the label's older binaries.
+void save_cached(Gpu* g, cl_program p, const std::string& path, const std::string& stem) {
+    const ClApi* cl = g->cl;
+    size_t size = 0;
+    if (cl->GetProgramInfo(p, CL_PROGRAM_BINARY_SIZES, sizeof size, &size, nullptr) != CL_SUCCESS || !size) return;
+    std::vector<unsigned char> bin(size);
+    unsigned char* bp = bin.data();
+    if (cl->GetProgramInfo(p, CL_PROGRAM_BINARIES, sizeof bp, &bp, nullptr) != CL_SUCCESS) return;
+    mkdir(g_cache_dir.c_str(), 0700);
+    const std::string tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    const bool ok = fwrite(bin.data(), 1, size, f) == size;
+    if (fclose(f) != 0 || !ok || rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+        return;
+    }
+    if (DIR* d = opendir(g_cache_dir.c_str())) {
+        const std::string name = path.substr(path.rfind('/') + 1), prefix = stem + "-";
+        while (dirent* de = readdir(d)) {
+            const std::string other = de->d_name;
+            if (other != name && other.compare(0, prefix.size(), prefix) == 0 && other.size() == name.size())
+                unlink((g_cache_dir + "/" + other).c_str());
+        }
+        closedir(d);
+    }
+}
+
+// Builds pr once from src with opts, or loads it from the cache (merge_gpu_cache), and creates the
+// named kernels, each needing at least min_group[k] work items per group; false with the reason in
+// pr->error.
 bool build_locked(Gpu* g, Program* pr, const char* label, const std::string& src, const char* opts,
                   const std::vector<std::pair<const char*, size_t>>& names) {
     if (pr->built) return pr->error.empty();
     pr->built = true;
     const ClApi* cl = g->cl;
     double t0 = now_ms();
-    const char* srcp = src.c_str();
     cl_int e = 0;
-    pr->prog = cl->CreateProgramWithSource(g->ctx, 1, &srcp, nullptr, &e);
-    if (!pr->prog) {
-        pr->error = "clCreateProgramWithSource failed: " + std::to_string(e);
-        return false;
+    std::string path, stem;
+    if (!g_cache_dir.empty()) {
+        path = cache_path(g, label, src, opts, &stem);
+        pr->prog = load_cached(g, path, opts);
     }
-    e = cl->BuildProgram(pr->prog, 1, &g->dev, opts, nullptr, nullptr);
-    if (e != CL_SUCCESS) {
-        size_t n = 0;
-        cl->GetProgramBuildInfo(pr->prog, g->dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &n);
-        std::string log(n, '\0');
-        if (n) cl->GetProgramBuildInfo(pr->prog, g->dev, CL_PROGRAM_BUILD_LOG, n, &log[0], nullptr);
-        if (log.size() > 1500) log.resize(1500);
-        pr->error = std::string(label) + " build failed (" + std::to_string(e) + "): " + log.c_str();
-        return false;
+    const bool cached = pr->prog != nullptr;
+    if (!cached) {
+        const char* srcp = src.c_str();
+        pr->prog = cl->CreateProgramWithSource(g->ctx, 1, &srcp, nullptr, &e);
+        if (!pr->prog) {
+            pr->error = "clCreateProgramWithSource failed: " + std::to_string(e);
+            return false;
+        }
+        e = cl->BuildProgram(pr->prog, 1, &g->dev, opts, nullptr, nullptr);
+        if (e != CL_SUCCESS) {
+            size_t n = 0;
+            cl->GetProgramBuildInfo(pr->prog, g->dev, CL_PROGRAM_BUILD_LOG, 0, nullptr, &n);
+            std::string log(n, '\0');
+            if (n) cl->GetProgramBuildInfo(pr->prog, g->dev, CL_PROGRAM_BUILD_LOG, n, &log[0], nullptr);
+            if (log.size() > 1500) log.resize(1500);
+            pr->error = std::string(label) + " build failed (" + std::to_string(e) + "): " + log.c_str();
+            return false;
+        }
+        if (!path.empty()) save_cached(g, pr->prog, path, stem);
     }
     for (const auto& nm : names) {
         cl_kernel k = cl->CreateKernel(pr->prog, nm.first, &e);
@@ -696,7 +870,7 @@ bool build_locked(Gpu* g, Program* pr, const char* label, const std::string& src
         pr->kernels.emplace_back(nm.first, k);
     }
     pr->build_ms = now_ms() - t0;
-    appendf(pr->info, "%s %.0f ms (", label, pr->build_ms);
+    appendf(pr->info, "%s %.0f ms%s (", label, pr->build_ms, cached ? " from cache" : "");
     for (size_t i = 0; i < pr->kernels.size(); i++) {
         cl_ulong priv = 0, local = 0;
         cl->GetKernelWorkGroupInfo(pr->kernels[i].second, g->dev, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof priv, &priv, nullptr);
@@ -727,7 +901,7 @@ bool check_mul24_locked(Gpu* g, cl_kernel k, std::string* err) {
     for (cl_uint a = 7; a < 65536; a += 4099) in.push_back(a);
     std::vector<cl_uint> out(in.size());
     cl_int e = 0;
-    Scope sc{cl, g->q, {}, {}};
+    Scope sc{cl, g->q, {}, {}, {}};
     cl_mem din = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, in.size() * 4, in.data(), &e));
     cl_mem dout = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_WRITE_ONLY, out.size() * 4, nullptr, &e));
     size_t n = in.size();
@@ -747,15 +921,19 @@ bool check_mul24_locked(Gpu* g, cl_kernel k, std::string* err) {
     return true;
 }
 
+// The alignment program: the pipeline ahead of the merge with the L2 kernels for narrow sums (see
+// kNarrowMax). Their 64-bit versions are a second program (align_wide_locked), built only when a
+// burst needs them: each kernel adds 60-150 ms to the build.
 bool align_program_locked(Gpu* g, std::string* err) {
     Program* pr = &g->align;
     const bool first = !pr->built;
     if (!build_locked(g, pr, "align",
-                      kAlignSource + cand_source(true) + cand_source(false) + search_source(2, true)
-                          + search_source(4, false),
+                      std::string(kBestCand) + kAlignSource + cand_source(true, false) + cand_source(false, true)
+                          + search_source(kRadius[0], true, kRowsPerItem[0], false)
+                          + search_source(kRadius[1], false, kRowsPerItem[1], true),
                       "-cl-std=CL2.0",
-                      {{"align_search_l1_r2", 64}, {"align_search_l2_r4", 64}, {"align_cand_l1", 1},
-                       {"align_cand_l2", 1}, {"align_pick", 1}, {"unpack_grey", 1}, {"down", 1}, {"sharpness", 256},
+                      {{"align_search_l1_r2", 64}, {"align_search_l2_r4_u", 64}, {"align_cand_l1", 1},
+                       {"align_cand_l2_u", 1}, {"align_pick", 1}, {"unpack_grey", 1}, {"down", 1}, {"sharpness", 256},
                        {"check_mul24", 1}})) {
         *err = pr->error;
         return false;
@@ -771,9 +949,21 @@ bool align_program_locked(Gpu* g, std::string* err) {
     return true;
 }
 
+bool align_wide_locked(Gpu* g, std::string* err) {
+    Program* pr = &g->align_wide;
+    if (!build_locked(g, pr, "align wide",
+                      std::string(kBestCand) + cand_source(false, false)
+                          + search_source(kRadius[1], false, kRowsPerItem[1], false),
+                      "-cl-std=CL2.0", {{"align_search_l2_r4", 64}, {"align_cand_l2", 1}})) {
+        *err = pr->error;
+        return false;
+    }
+    return true;
+}
+
 // Build times not yet reported, into stats (once per program).
 void report_builds(Gpu* g, MergeStats* stats) {
-    for (Program* pr : {&g->merge_plain, &g->merge_stats, &g->align}) {
+    for (Program* pr : {&g->merge_plain, &g->merge_stats, &g->align, &g->align_wide}) {
         if (!pr->built || !pr->error.empty() || pr->reported) continue;
         pr->reported = true;
         stats->gpu_build_ms += pr->build_ms;
@@ -868,7 +1058,7 @@ bool merge_on_gpu_locked(Gpu* g, Scope& sc, cl_kernel k, cl_mem dframes, cl_mem 
             cl_event ev = nullptr;
             e = cl->EnqueueNDRangeKernel(g->q, k, 2, nullptr, gsz, lsz, 0, nullptr, &ev);
             if (e != CL_SUCCESS) return fail("merge kernel");
-            sc.events.push_back(ev);
+            sc.push(ev, "merge");
         }
     }
     if ((e = cl->Finish(g->q)) != CL_SUCCESS) return fail("merge kernel run");
@@ -940,6 +1130,11 @@ Workspace* workspace_locked(Gpu* g, int width, int height, int count, std::strin
 
 }  // namespace
 
+void merge_gpu_cache(const char* dir) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_cache_dir = dir ? dir : "";
+}
+
 void merge_gpu_release() {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_gpu && g_gpu->cl) g_gpu->ws.release(g_gpu->cl);
@@ -980,7 +1175,7 @@ bool merge_tiles_gpu(int width, int height, const MergeInput* frames, int count,
     const ClApi* cl = g->cl;
     double t0 = now_ms();
     const size_t npx = static_cast<size_t>(width) * height;
-    Scope sc{cl, g->q, {}, {}};
+    Scope sc{cl, g->q, {}, {}, {}};
     cl_int e = 0;
     std::vector<const void*> src(count);
     for (int z = 0; z < count; z++) src[z] = frames[z].raw;
@@ -1012,16 +1207,26 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
         *err = g->error;
         return false;
     }
+    // L2 sums in 32 bits when no grey value can exceed kNarrowMax (frames of the usual 10 bits at
+    // their own exposure), else 64 bits: the narrow kernels are 1.6x faster.
+    const double raw_max = pf.raw10 ? 1023 : 65535;
+    bool narrow = true;
+    for (int z = 0; z < count; z++) {
+        const double black4 = meta[z].black[0] + meta[z].black[1] + meta[z].black[2] + meta[z].black[3];
+        if (!(meta[z].scale > 0) || (4 * raw_max - black4) * meta[z].scale + 0.5 > kNarrowMax) narrow = false;
+    }
     cl_kernel kmerge = merge_kernel_locked(g, p.stats, err);
-    if (!kmerge || !align_program_locked(g, err)) return false;
+    if (!kmerge || !align_program_locked(g, err) || (!narrow && !align_wide_locked(g, err))) return false;
     report_builds(g, stats);
     const ClApi* cl = g->cl;
     cl_kernel kunpack = g->align.get("unpack_grey"), kdown = g->align.get("down");
     cl_kernel ksharp = g->align.get("sharpness");
-    cl_kernel kcand1 = g->align.get("align_cand_l1"), kcand2 = g->align.get("align_cand_l2");
-    cl_kernel ksearch0 = g->align.get("align_search_l1_r2"), ksearch = g->align.get("align_search_l2_r4");
+    cl_kernel kcand1 = g->align.get("align_cand_l1");
+    cl_kernel kcand2 = narrow ? g->align.get("align_cand_l2_u") : g->align_wide.get("align_cand_l2");
+    cl_kernel ksearch0 = g->align.get("align_search_l1_r2");
+    cl_kernel ksearch = narrow ? g->align.get("align_search_l2_r4_u") : g->align_wide.get("align_search_l2_r4");
     cl_kernel kpick = g->align.get("align_pick");
-    Scope sc{cl, g->q, {}, {}};
+    Scope sc{cl, g->q, {}, {}, {}};
     cl_int e = 0;
     auto fail = [&](const char* what) {
         *err = std::string(what) + " failed: " + std::to_string(e);
@@ -1091,7 +1296,7 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
         cl_event ev = nullptr;
         if ((e = cl->EnqueueNDRangeKernel(g->q, kunpack, 2, nullptr, gsz, nullptr, 0, nullptr, &ev)) != CL_SUCCESS)
             return fail("unpack kernel");
-        sc.events.push_back(ev);
+        sc.push(ev, "unpack");
     }
     for (int l = 1; l < kLevels; l++) {
         int a = 0, f = kFactor[l];
@@ -1106,7 +1311,7 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
         cl_event ev = nullptr;
         if ((e = cl->EnqueueNDRangeKernel(g->q, kdown, 3, nullptr, gsz, nullptr, 0, nullptr, &ev)) != CL_SUCCESS)
             return fail("pyramid kernel");
-        sc.events.push_back(ev);
+        sc.push(ev, "down");
     }
 
     // Released once the unpack has run: an upload buffer (~10 ms, while the GPU works) or the imports.
@@ -1132,7 +1337,7 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
         cl_event ev = nullptr;
         if ((e = cl->EnqueueNDRangeKernel(g->q, ksharp, 3, nullptr, gsz, lsz, 0, nullptr, &ev)) != CL_SUCCESS)
             return fail("sharpness kernel");
-        sc.events.push_back(ev);
+        sc.push(ev, "sharpness");
         std::vector<cl_ulong> part(gx * gy * nz);
         if ((e = cl->EnqueueReadBuffer(g->q, dpart, CL_TRUE, 0, part.size() * 8, part.data(), 0, nullptr, nullptr))
             != CL_SUCCESS)
@@ -1189,7 +1394,7 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
         cl_event ev = nullptr;
         if ((e = cl->EnqueueNDRangeKernel(g->q, kcand, 3, nullptr, csz, lsz, 0, nullptr, &ev)) != CL_SUCCESS)
             return fail("candidate kernel");
-        sc.events.push_back(ev);
+        sc.push(ev, kCandLabel[l]);
         // The search: L1 within +-2 at the finest level, L2 within +-4 above (kRadius).
         cl_kernel ks = l == 0 ? ksearch0 : ksearch;
         const int side = 2 * radius + 1;
@@ -1205,10 +1410,10 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
         cl->SetKernelArg(ks, a++, sizeof lny[l], &lny[l]);
         cl->SetKernelArg(ks, a++, sizeof count, &count);
         cl->SetKernelArg(ks, a++, sizeof drows, &drows);
-        size_t ssz[3] = {gx, static_cast<size_t>(lny[l]) * side, static_cast<size_t>(count)};
+        size_t ssz[3] = {gx, static_cast<size_t>(lny[l]) * side / kRowsPerItem[l], static_cast<size_t>(count)};
         if ((e = cl->EnqueueNDRangeKernel(g->q, ks, 3, nullptr, ssz, lsz, 0, nullptr, &ev)) != CL_SUCCESS)
             return fail("search kernel");
-        sc.events.push_back(ev);
+        sc.push(ev, kSearchLabel[l]);
         a = 0;
         cl->SetKernelArg(kpick, a++, sizeof ref, &ref);
         cl->SetKernelArg(kpick, a++, sizeof radius, &radius);
@@ -1221,7 +1426,7 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
         cl->SetKernelArg(kpick, a++, sizeof dfield[l], &dfield[l]);
         if ((e = cl->EnqueueNDRangeKernel(g->q, kpick, 3, nullptr, tsz, lsz, 0, nullptr, &ev)) != CL_SUCCESS)
             return fail("pick kernel");
-        sc.events.push_back(ev);
+        sc.push(ev, kPickLabel[l]);
     }
     // The finest field: per-frame mean shift, and the offsets themselves with p.stats.
     const size_t ntiles = static_cast<size_t>(lnx[0]) * lny[0];
@@ -1249,6 +1454,7 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
                              lny[0], p, out, &st, err))
         return false;
     st.merge_ms = now_ms() - t3;
+    sc.profile();
     st.gpu = st.gpu_align = true;
     st.gpu_import = import;
     *stats = st;

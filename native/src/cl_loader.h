@@ -44,6 +44,8 @@ struct ClApi {
     decltype(&clCreateCommandQueueWithProperties) CreateCommandQueueWithProperties;
     decltype(&clReleaseCommandQueue) ReleaseCommandQueue;
     decltype(&clCreateProgramWithSource) CreateProgramWithSource;
+    decltype(&clCreateProgramWithBinary) CreateProgramWithBinary;
+    decltype(&clGetProgramInfo) GetProgramInfo;
     decltype(&clBuildProgram) BuildProgram;
     decltype(&clGetProgramBuildInfo) GetProgramBuildInfo;
     decltype(&clReleaseProgram) ReleaseProgram;
