@@ -4,7 +4,7 @@
 
 ### 0.1 Citation shorthand
 
-- `s1:` `s2:` `s3:` = `$W/src{1,2,3}/sources/`. Here `$W` is `/storage/emulated/0/Dev/camera-app/reference/miui-camera/work-5.1`.
+- `s1:` `s2:` `s3:` = `$W/src{1,2,3}/sources/`. Here `$W` is `~/Dev/camera-app/reference/miui-camera/work-5.1`.
 - `dump:` = `$W/device_camera_dump.txt`; `hal:` = `$W/tags_hal.txt` (line number).
 - `BaseImpl` / `QcomImpl` = `s2:com/android/camera2/compat/MiCameraCompat{Base,Qcom}Impl.java`.
 - `C0118` = `s3:defpackage/C0118.java` (`com.mi.device.Common`).
