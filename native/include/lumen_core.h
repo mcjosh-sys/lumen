@@ -59,9 +59,13 @@ LUMEN_API void lumen_pool_unlock(lumen_pool* p, int index);
 #define LUMEN_MERGE_CPU 1
 LUMEN_API char* lumen_merge_dng(lumen_pool* p, int count, const char* manifest, size_t manifest_len,
                                 const char* path, const char* software, int threads, int flags);
-// Sets up OpenCL and builds the GPU merge kernel (~0.15-0.2 s, once per process), so the first
-// merge does not pay for it. Returns a malloc'd report starting with "ok:" or "error:".
-LUMEN_API char* lumen_merge_warmup(void);
+// Sets up OpenCL and builds the GPU merge and alignment kernels (~0.5 s, once per process), so the
+// first merge does not pay for it. With sizes (else 0), also makes the GPU buffers for merging
+// count frames of width x height (~330 MB for 8 of 12MP), kept between merges until
+// lumen_merge_release. Returns a malloc'd report starting with "ok:" or "error:".
+LUMEN_API char* lumen_merge_warmup(int width, int height, int count);
+// Frees the GPU merge's buffers; the next merge makes them again.
+LUMEN_API void lumen_merge_release(void);
 // lumen_pool_bench: for a pool with GPU use and one without, allocate it, copy a synthetic frame
 // into every buffer, read every buffer back and, when dir is not null, write the pool to files in
 // dir (deleted afterwards), timing each step.

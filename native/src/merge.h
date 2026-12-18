@@ -34,11 +34,13 @@ struct MergeStats {
     double gray_ms = 0, align_ms = 0, merge_ms = 0;
     bool gpu = false;                // the merge ran on the GPU
     bool gpu_align = false;          // so did the unpack, pyramid and alignment (merge_packed_gpu)
+    bool gpu_import = false;         // ...reading the packed frames in place (imported, no upload)
     std::string gpu_error;           // why a requested GPU merge fell back to the CPU
-    // GPU merge parts (within merge_ms): program build (first use only), frame upload, the merge
-    // kernels (profiled) and reading the result back.
+    // GPU merge parts (within merge_ms): program build (first use only), frame upload (or import),
+    // the merge kernels (profiled) and reading the result back.
     double gpu_build_ms = 0, gpu_upload_ms = 0, gpu_kernel_ms = 0, gpu_read_ms = 0;
     double gpu_align_ms = 0;         // with gpu_align: the alignment kernels (profiled, within align_ms)
+    double gpu_alloc_ms = 0;         // with gpu_align: making its GPU buffers, when this merge had to
     std::string gpu_info;            // with the build: the compiled kernel's memory use
     std::vector<double> mean_shift;  // per frame: mean |offset| of the finest-level tiles, raw pixels
     std::vector<double> rejected;    // per frame: mean Wiener weight A (0 = fully merged, 1 = rejected);

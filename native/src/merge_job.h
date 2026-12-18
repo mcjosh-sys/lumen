@@ -3,10 +3,13 @@
 
 #include <stdint.h>
 
+#include <string>
 #include <vector>
 
 #include "lbf.h"
 #include "merge.h"
+
+typedef struct AHardwareBuffer AHardwareBuffer;
 
 namespace lumen {
 
@@ -31,5 +34,11 @@ bool merge_frames(const Burst& b, const std::vector<std::vector<uint16_t>>& raw,
 // byte (GPU-usable pool buffers), so the CPU unpack bulk-copies each frame first.
 bool merge_packed(const Burst& b, const std::vector<const uint8_t*>& packed, int first, MergeParams mp,
                   bool uncached, MergeRun* run);
+
+// The GPU pipeline of merge_packed on frames in AHardwareBuffers (ahb[k] is frame first + k), which
+// OpenCL reads in place: no CPU access, no copy. False with the reason in *err if it fails; there
+// is no fallback here.
+bool merge_ahb_gpu(const Burst& b, const std::vector<AHardwareBuffer*>& ahb, int first, MergeParams mp,
+                   MergeRun* run, std::string* err);
 
 }  // namespace lumen

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "lumen_core.h"
+#include "pool.h"
 
 namespace {
 
@@ -123,6 +124,14 @@ LUMEN_API lumen_pool* lumen_pool_create(int count, size_t bytes, int gpu, char* 
     }
     return p;
 }
+
+}  // extern "C"
+
+AHardwareBuffer* lumen::pool_buffer(const lumen_pool* p, int index) {
+    return p && index >= 0 && index < static_cast<int>(p->bufs.size()) ? p->bufs[index] : nullptr;
+}
+
+extern "C" {
 
 LUMEN_API int lumen_pool_count(const lumen_pool* p) { return p ? static_cast<int>(p->bufs.size()) : 0; }
 LUMEN_API size_t lumen_pool_bytes(const lumen_pool* p) { return p ? p->bytes : 0; }
