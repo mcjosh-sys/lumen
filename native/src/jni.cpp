@@ -117,3 +117,8 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_mcjosh_lumen_NativeCore_mergeRelease(JNIEnv*, jclass) {
     lumen_merge_release();
 }
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_mcjosh_lumen_NativeCore_mergeResultKeys(JNIEnv* env, jclass) {
+    return env->NewStringUTF(lumen_merge_result_keys());
+}

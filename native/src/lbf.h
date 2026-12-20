@@ -71,6 +71,10 @@ bool open_burst(const char* path, Burst* b, std::string* err);
 // The app uses it for bursts held in memory.
 bool parse_manifest(const char* text, size_t len, int count, Burst* b, std::string* err);
 
+// The capture result keys that parse_manifest() and the DNG writer read, one per line. A manifest
+// made only for merging needs no others.
+extern const char kMergeResultKeys[];
+
 // Lens shading gain of frame m at sensor pixel (x, y), bilinear on the map; 1 without a map.
 float lsc_gain(const Burst& b, const FrameMeta& m, int x, int y);
 

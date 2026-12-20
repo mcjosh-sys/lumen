@@ -13,6 +13,23 @@
 
 namespace lumen {
 
+// Every result key read below and in write_dng(): add new ones here, or the app leaves them out.
+const char kMergeResultKeys[] =
+    "android.sensor.timestamp\n"
+    "android.sensor.exposureTime\n"
+    "android.sensor.frameDuration\n"
+    "android.sensor.sensitivity\n"
+    "android.control.postRawSensitivityBoost\n"
+    "android.sensor.rollingShutterSkew\n"
+    "android.sensor.dynamicBlackLevel\n"
+    "android.sensor.dynamicWhiteLevel\n"
+    "android.sensor.noiseProfile\n"
+    "android.colorCorrection.transform\n"
+    "android.colorCorrection.gains\n"
+    "android.statistics.lensShadingCorrectionMap\n"
+    "android.lens.aperture\n"
+    "android.lens.focalLength";
+
 namespace {
 
 uint32_t get32(const uint8_t* p) {

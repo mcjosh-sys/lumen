@@ -152,6 +152,8 @@ extern "C" LUMEN_API char* lumen_merge_warmup(int width, int height, int count, 
 
 extern "C" LUMEN_API void lumen_merge_release(void) { merge_gpu_release(); }
 
+extern "C" LUMEN_API const char* lumen_merge_result_keys(void) { return kMergeResultKeys; }
+
 extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const char* manifest, size_t manifest_len,
                                            const char* path, const char* software, int threads, int flags) {
     double t0 = now_ms();
