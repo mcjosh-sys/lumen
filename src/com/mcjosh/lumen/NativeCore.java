@@ -75,6 +75,9 @@ final class NativeCore {
     /** Frees the GPU merge's buffers; the next merge makes them again. */
     static native void mergeRelease();
 
+    /** The capture result keys {@link #mergeDng} reads from a manifest, one per line. */
+    static native String mergeResultKeys();
+
     /** Both reports, or why the library is missing. */
     static String report(int w, int h, int iters) {
         if (!AVAILABLE) return "liblumen.so not loaded";

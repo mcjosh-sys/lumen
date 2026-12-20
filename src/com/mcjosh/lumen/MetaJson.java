@@ -17,7 +17,9 @@ import android.util.Size;
 
 import java.lang.reflect.Array;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Camera metadata as JSON for LBF manifests (docs/lbf.md): every key of a capture result or of the
@@ -29,12 +31,52 @@ final class MetaJson {
 
     static final int MAX_BLOB = 64 * 1024;
 
-    static void result(StringBuilder sb, CaptureResult r) {
-        List<String> names = new ArrayList<>();
-        List<Object> values = new ArrayList<>();
-        for (CaptureResult.Key<?> k : r.getKeys()) {
+    /**
+     * The keys a camera's results carry, learned from a few results. CaptureResult.getKeys() costs
+     * ~10 ms a result here (it reflects over CaptureResult's fields, rebuilds every vendor key and
+     * reads every value to see which are set), while get() on a known key takes microseconds.
+     * Not thread-safe.
+     */
+    static final class ResultKeys {
+        private final Set<String> only;
+        private final LinkedHashMap<String, CaptureResult.Key<?>> byName = new LinkedHashMap<>();
+        private CaptureResult.Key<?>[] keys = new CaptureResult.Key<?>[0];
+
+        /** only: the key names to keep, or null for all. */
+        ResultKeys(Set<String> only) { this.only = only; }
+
+        boolean isEmpty() { return byName.isEmpty(); }
+
+        int size() { return keys.length; }
+
+        /** Whether every key in only has been seen (never, without only). */
+        boolean complete() { return only != null && byName.size() == only.size(); }
+
+        /** Adds the keys set in r (slow, as above), then any others in also (may be null). */
+        void learn(CaptureResult r, List<CaptureResult.Key<?>> also) {
+            boolean added = add(r.getKeys());
+            if (also != null) added |= add(also);
+            if (added) keys = byName.values().toArray(new CaptureResult.Key<?>[0]);
+        }
+
+        private boolean add(List<CaptureResult.Key<?>> ks) {
+            boolean added = false;
+            for (CaptureResult.Key<?> k : ks) {
+                if (only == null || only.contains(k.getName())) added |= byName.putIfAbsent(k.getName(), k) == null;
+            }
+            return added;
+        }
+    }
+
+    /** Every key in keys that r has set. */
+    static void result(StringBuilder sb, CaptureResult r, ResultKeys keys) {
+        List<String> names = new ArrayList<>(keys.keys.length);
+        List<Object> values = new ArrayList<>(keys.keys.length);
+        for (CaptureResult.Key<?> k : keys.keys) {
+            Object v = safeGet(() -> r.get(k));
+            if (v == null) continue;
             names.add(k.getName());
-            values.add(safeGet(() -> r.get(k)));
+            values.add(v);
         }
         object(sb, names, values);
     }
@@ -179,6 +221,7 @@ final class MetaJson {
             sb.append('}');
             return true;
         }
+        if (primitiveArray(sb, v)) return true;
         if (v.getClass().isArray()) {
             int n = Array.getLength(v);
             sb.append('[');
@@ -190,6 +233,60 @@ final class MetaJson {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Arrays of primitives without boxing each element through reflection (the same text as the
+     * generic path): a result's Qualcomm statistics grids alone are ~20,000 ints.
+     */
+    private static boolean primitiveArray(StringBuilder sb, Object v) {
+        if (v instanceof int[]) {
+            int[] a = (int[]) v;
+            sb.append('[');
+            for (int i = 0; i < a.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(a[i]);
+            }
+        } else if (v instanceof long[]) {
+            long[] a = (long[]) v;
+            sb.append('[');
+            for (int i = 0; i < a.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(a[i]);
+            }
+        } else if (v instanceof short[]) {
+            short[] a = (short[]) v;
+            sb.append('[');
+            for (int i = 0; i < a.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(a[i]);
+            }
+        } else if (v instanceof float[]) {
+            float[] a = (float[]) v;
+            sb.append('[');
+            for (int i = 0; i < a.length; i++) {
+                if (i > 0) sb.append(',');
+                number(sb, a[i]);
+            }
+        } else if (v instanceof double[]) {
+            double[] a = (double[]) v;
+            sb.append('[');
+            for (int i = 0; i < a.length; i++) {
+                if (i > 0) sb.append(',');
+                number(sb, a[i]);
+            }
+        } else if (v instanceof boolean[]) {
+            boolean[] a = (boolean[]) v;
+            sb.append('[');
+            for (int i = 0; i < a.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(a[i] ? "true" : "false");
+            }
+        } else {
+            return false;
+        }
+        sb.append(']');
+        return true;
     }
 
     private static boolean pair(StringBuilder sb, Object a, Object b) {

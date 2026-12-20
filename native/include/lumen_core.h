@@ -67,6 +67,8 @@ LUMEN_API char* lumen_merge_dng(lumen_pool* p, int count, const char* manifest, 
 LUMEN_API char* lumen_merge_warmup(int width, int height, int count, const char* cache_dir);
 // Frees the GPU merge's buffers; the next merge makes them again.
 LUMEN_API void lumen_merge_release(void);
+// The capture result keys lumen_merge_dng reads from a manifest, one per line (a static string).
+LUMEN_API const char* lumen_merge_result_keys(void);
 // lumen_pool_bench: for a pool with GPU use and one without, allocate it, copy a synthetic frame
 // into every buffer, read every buffer back and, when dir is not null, write the pool to files in
 // dir (deleted afterwards), timing each step.

@@ -24,6 +24,7 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -110,6 +111,7 @@ final class RawRing {
     private volatile boolean poolReady;
     private volatile boolean burstBusy;   // a burst is being copied or written
     private String charsJson;             // io thread: the characteristics as JSON, made once
+    private final MetaJson.ResultKeys resultKeys;   // io thread
     /** Capture results by sensor timestamp (camera thread in, io thread out), the last ~2 s. */
     private final ConcurrentHashMap<Long, TotalCaptureResult> resultsByTs = new ConcurrentHashMap<>();
 
@@ -148,6 +150,10 @@ final class RawRing {
         this.burstDir = c.burstDir;
         this.merge = c.merge;
         this.workDir = c.workDir;
+        // A manifest made only for merging (no LBF saved) needs only the result keys the merge reads:
+        // 113 KB of JSON instead of ~910 KB, ~15 ms less to write here and 20-35 ms less to parse.
+        this.resultKeys = new MetaJson.ResultKeys(c.burstDir == null && c.merge != null && NativeCore.AVAILABLE
+                ? new HashSet<>(Arrays.asList(NativeCore.mergeResultKeys().split("\n"))) : null);
         this.gyro = c.burstDir != null || c.merge != null ? GyroRecorder.start(c.sensors) : null;
         this.label = c.format;
         this.hold = c.hold;
@@ -181,7 +187,10 @@ final class RawRing {
         if (r.get(CaptureResult.SENSOR_NOISE_PROFILE) != null) withNoise.incrementAndGet();
         if (r.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL) != null) withBlack.incrementAndGet();
         if (r.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL) != null) withWhite.incrementAndGet();
-        if (n == 30) describe(r);   // once 3A has settled a little
+        if (n == 30) {   // once 3A has settled a little
+            describe(r);
+            if (savesBursts()) io.post(() -> prepareJson(r));
+        }
     }
 
     void onLost() { lost.incrementAndGet(); }
@@ -363,11 +372,10 @@ final class RawRing {
                 if (missing == 0) break;
                 SystemClock.sleep(10);
             }
-            if (charsJson == null) {
-                StringBuilder c = new StringBuilder(1 << 16);
-                MetaJson.characteristics(c, chars);
-                charsJson = c.toString();
-            }
+            long tWait = System.nanoTime();
+            TotalCaptureResult newest = null;
+            for (TotalCaptureResult r : rs) if (r != null) newest = r;
+            prepareJson(newest);
             StringBuilder sb = new StringBuilder(1 << 20);
             sb.append("{\"format\":\"lbf\",\"version\":1,\"app\":");
             MetaJson.string(sb, app);
@@ -389,13 +397,15 @@ final class RawRing {
                     .append(",\"timestamp_source\":\"").append(realtime ? "realtime" : "unknown")
                     .append("\",\"frames\":[");
             int missing = 0;
+            long tHead = System.nanoTime();
             for (int i = 0; i < ts.length; i++) {
                 if (i > 0) sb.append(',');
                 sb.append("{\"timestamp\":").append(ts[i]).append(",\"result\":");
-                if (rs[i] != null) MetaJson.result(sb, rs[i]);
+                if (rs[i] != null) MetaJson.result(sb, rs[i], resultKeys);
                 else { sb.append("null"); missing++; }
                 sb.append('}');
             }
+            long tResults = System.nanoTime();
             sb.append("],\"characteristics\":").append(charsJson);
             int gyroSamples = 0;
             if (gyro != null) {
@@ -407,8 +417,13 @@ final class RawRing {
                 sb.append('}');
             }
             sb.append('}');
+            long tGyro = System.nanoTime();
             byte[] manifest = sb.toString().getBytes(StandardCharsets.UTF_8);
-            double jsonMs = (System.nanoTime() - t0) / 1e6;
+            long tEnd = System.nanoTime();
+            double jsonMs = (tEnd - t0) / 1e6;
+            String jsonParts = String.format(Locale.US, "wait %.0f, chars %.0f, results %.0f, gyro %.0f, bytes %.0f; %d KB",
+                    (tWait - t0) / 1e6, (tHead - tWait) / 1e6, (tResults - tHead) / 1e6, (tGyro - tResults) / 1e6,
+                    (tEnd - tGyro) / 1e6, manifest.length / 1024);
             String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(new Date(createdMs));
             if (burstDir != null) {
                 File dir = burstDir;
@@ -438,7 +453,7 @@ final class RawRing {
                     String report = NativeCore.mergeDng(pool, ts.length, manifest, out.getPath(),
                             app + " merge (" + ts.length + " frames)", 0, mergeGpu);
                     long ms = (System.nanoTime() - m0) / 1_000_000;
-                    Log.i(TAG, "merge: " + report + "; total " + ms + " ms (json " + Math.round(jsonMs) + " ms)");
+                    Log.i(TAG, "merge: " + report + "; total " + ms + " ms (json " + Math.round(jsonMs) + " ms: " + jsonParts + ")");
                     if (report != null && report.startsWith("ok")) merge.onMerged(out, ts.length, ms, report);
                     else {
                         out.delete();
@@ -446,10 +461,41 @@ final class RawRing {
                     }
                 }
             }
+            // Off the shutter path: keys that turned up since the ring started are written from the next burst on.
+            if (newest != null && !resultKeys.complete()) {
+                int before = resultKeys.size();
+                resultKeys.learn(newest, null);
+                if (resultKeys.size() > before) {
+                    Log.i(TAG, "burst: " + (resultKeys.size() - before) + " new result keys, written from the next burst on");
+                }
+            }
         } catch (RuntimeException e) {
             Log.e(TAG, "burst failed", e);
         } finally {
             burstBusy = false;
+        }
+    }
+
+    /**
+     * The characteristics JSON and the result keys (from r, may be null), made once. Result 30 posts
+     * this so that bursts don't pay for it; a burst before then makes them itself.
+     */
+    private void prepareJson(TotalCaptureResult r) {
+        long t0 = System.nanoTime();
+        boolean made = false;
+        if (charsJson == null) {
+            StringBuilder c = new StringBuilder(1 << 16);
+            MetaJson.characteristics(c, chars);
+            charsJson = c.toString();
+            made = true;
+        }
+        if (r != null && resultKeys.isEmpty()) {
+            resultKeys.learn(r, chars.getAvailableCaptureResultKeys());
+            made = true;
+        }
+        if (made) {
+            Log.i(TAG, String.format(Locale.US, "json: characteristics and %d result keys in %.0f ms", resultKeys.size(),
+                    (System.nanoTime() - t0) / 1e6));
         }
     }
 
