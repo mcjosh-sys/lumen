@@ -648,6 +648,7 @@ final class CameraController {
                 c.poolGpu = exp.ringGpu;
                 c.mergeGpu = exp.ringMergeGpu;
                 c.workDir = cacheDir;
+                c.calibrationDir = new File(app.getFilesDir(), "calibration");
                 c.sensors = app.getSystemService(android.hardware.SensorManager.class);
                 c.writeTestDirs = new File[] {cacheDir, experimentFile.getParentFile()};
                 ring = RawRing.create(c);

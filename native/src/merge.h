@@ -27,6 +27,13 @@ struct MergeParams {
     // The reference's noise model (Android's normalised S, O per 2x2 position) and white level.
     float noise_s[4] = {}, noise_o[4] = {};
     float white = 1023;
+    // Hot pixels (hot.h), replaced in every frame before the alignment by merge_frames and
+    // merge_packed_gpu (not merge_bayer): hot_list[0..hot_count) (indices y * width + x) and, with
+    // hot_find, those hot_find() finds at hot_threshold, which MergeStats::hot_found lists.
+    const int32_t* hot_list = nullptr;
+    int hot_count = 0;
+    bool hot_find = false;
+    int hot_threshold = 12;
 };
 
 struct MergeStats {
@@ -47,6 +54,8 @@ struct MergeStats {
                                      // empty after a GPU merge without p.stats
     std::vector<int16_t> offsets;    // with p.stats: finest-level tile offsets (dx, dy), count x ny x nx,
                                      // in plane pixels; zeros for the reference
+    std::vector<int32_t> hot_found;  // with p.hot_find: the hot pixels this burst shows, ascending
+    double hot_ms = 0;               // finding and replacing them (CPU; within gray_ms on the GPU)
 };
 
 // out: width x height black-subtracted Bayer values (raw units, the reference's exposure).

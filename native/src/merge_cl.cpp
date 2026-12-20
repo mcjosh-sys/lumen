@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "cl_loader.h"
+#include "hot.h"
 
 namespace lumen {
 
@@ -310,6 +311,86 @@ __kernel void unpack_grey(__global const uchar* packed, ulong offset, int row_st
     const ushort2 gv = (ushort2)(convert_ushort(min(65535.f, max(0.f, v0 + 0.5f))),
                                  convert_ushort(min(65535.f, max(0.f, v1 + 0.5f))));
     vstore2(gv, 0, grey + (size_t)z * gs + (size_t)y * gp + 2 * g);
+}
+
+// Hot pixels (hot.h), after the unpack. hot holds the listed pixels (y * width + x) in [0, n0) and
+// hot_find appends those it finds, up to end; *hotn counts them all, and if more than end - n0 were
+// found none of them count, as on the CPU.
+
+// Pixels x0 .. x0 + 3 of row y (x0 = 4 * id + 2; width is a multiple of 4), each appended if it is
+// above all 8 same-colour neighbours by more than t in every frame. Each frame's three rows are
+// three 8-wide loads (one pixel per item with scalar loads: 7.8 ms).
+__kernel void hot_find(__global const ushort* frames, int width, int height, int count, int t, __global int* hot,
+                       __global int* hotn, int end) {
+    const int x0 = 4 * get_global_id(0) + 2, y = get_global_id(1) + 2;
+    if (x0 >= width - 2 || y >= height - 2) return;
+    const size_t npx = (size_t)width * height;
+    __global const ushort* p = frames + (size_t)y * width + x0 - 2;
+    int4 alive = (int4)(-1);
+    for (int z = 0; z < count; z++, p += npx) {
+        const int8 a = convert_int8(vload8(0, p - 2 * width)), c = convert_int8(vload8(0, p));
+        const int8 b = convert_int8(vload8(0, p + 2 * width));
+        const int4 m = max(max(max(a.s0123, a.s2345), max(a.s4567, c.s0123)),
+                           max(max(c.s4567, b.s0123), max(b.s2345, b.s4567)));
+        alive &= c.s2345 - m > t;
+        if (!any(alive)) return;
+    }
+    const int k = y * width + x0;
+    if (alive.s0) { const int i = atomic_inc(hotn); if (i < end) hot[i] = k; }
+    if (alive.s1) { const int i = atomic_inc(hotn); if (i < end) hot[i] = k + 1; }
+    if (alive.s2) { const int i = atomic_inc(hotn); if (i < end) hot[i] = k + 2; }
+    if (alive.s3) { const int i = atomic_inc(hotn); if (i < end) hot[i] = k + 3; }
+}
+
+// Entry i of hot to replace: its pixel, or -1 past the entries that count or outside the interior.
+int hot_entry(int i, int width, int height, __global const int* hot, __global const int* hotn, int n0, int end) {
+    const int n = *hotn;
+    if (i >= (n > end ? n0 : n)) return -1;
+    const int k = hot[i], x = k % width, y = k / width;
+    return x >= 2 && x < width - 2 && y >= 2 && y < height - 2 ? k : -1;
+}
+
+// Entry i's replacement in frame z, the median of its 8 same-colour neighbours (the mean of the
+// middle two, rounded up) as hot_fix() computes it, from the frames before any is replaced.
+__kernel void hot_value(__global const ushort* frames, int width, int height, int count, __global const int* hot,
+                        __global const int* hotn, int n0, int end, __global ushort* vals) {
+    const int i = get_global_id(0), z = get_global_id(1);
+    const int k = hot_entry(i, width, height, hot, hotn, n0, end);
+    if (k < 0) return;
+    __global const ushort* p = frames + (size_t)z * width * height + k;
+    const int w2 = 2 * width;
+    int v0 = p[-w2 - 2], v1 = p[-w2], v2 = p[-w2 + 2], v3 = p[-2], v4 = p[2], v5 = p[w2 - 2], v6 = p[w2],
+        v7 = p[w2 + 2];
+    // Batcher's odd-even merge sort of 8 (19 compare-exchanges) in registers: an array went to local memory.
+#define CX(a, b) { const int lo = min(a, b); b = max(a, b); a = lo; }
+    CX(v0, v1) CX(v2, v3) CX(v4, v5) CX(v6, v7)
+    CX(v0, v2) CX(v1, v3) CX(v4, v6) CX(v5, v7)
+    CX(v1, v2) CX(v5, v6)
+    CX(v0, v4) CX(v1, v5) CX(v2, v6) CX(v3, v7)
+    CX(v2, v4) CX(v3, v5)
+    CX(v1, v2) CX(v3, v4) CX(v5, v6)
+#undef CX
+    vals[(size_t)i * count + z] = (ushort)((v3 + v4 + 1) >> 1);
+}
+
+__kernel void hot_put(__global ushort* frames, int width, int height, int count, __global const int* hot,
+                      __global const int* hotn, int n0, int end, __global const ushort* vals) {
+    const int i = get_global_id(0), z = get_global_id(1);
+    const int k = hot_entry(i, width, height, hot, hotn, n0, end);
+    if (k >= 0) frames[(size_t)z * width * height + k] = vals[(size_t)i * count + z];
+}
+
+// The grey pixel over entry i in frame z, again from the replaced frames, as unpack_grey.
+__kernel void hot_grey(__global const ushort* frames, int width, int height, int count, __global const int* hot,
+                       __global const int* hotn, int n0, int end, __global const float* gpar, __global ushort* grey,
+                       int gp, int gs) {
+    const int i = get_global_id(0), z = get_global_id(1);
+    const int k = hot_entry(i, width, height, hot, hotn, n0, end);
+    if (k < 0) return;
+    const int gx = k % width / 2, gy = k / width / 2;
+    __global const ushort* a = frames + (size_t)z * width * height + (size_t)(2 * gy) * width + 2 * gx;
+    const float v = ((float)(a[0] + a[1] + a[width] + a[width + 1]) - gpar[2 * z]) * gpar[2 * z + 1];
+    grey[(size_t)z * gs + (size_t)gy * gp + gx] = convert_ushort(min(65535.f, max(0.f, v + 0.5f)));
 }
 
 // One pyramid level: the f x f box average with rounding, as merge.cpp's down(). Pitch and frame
@@ -910,7 +991,8 @@ bool align_program_locked(Gpu* g, std::string* err) {
                             + search_source(kRadius[1], false, true, false);
     const std::vector<std::pair<const char*, size_t>> names = {
         {"align_search_l1_r2", 64}, {"align_cand_l1", 64}, {"align_search_l2_r4_u", 64}, {"align_cand_l2_u", 64},
-        {"align_pick", 64}, {"unpack_grey", 1}, {"down", 1}, {"sharpness", 256}, {"check_mul24", 1}};
+        {"align_pick", 64}, {"unpack_grey", 1}, {"down", 1}, {"sharpness", 256}, {"check_mul24", 1},
+        {"hot_find", 64}, {"hot_value", 1}, {"hot_put", 1}, {"hot_grey", 1}};
     if (!build_locked(g, pr, "align", src, "-cl-std=CL2.0", names)) {
         *err = pr->error;
         return false;
@@ -1309,6 +1391,64 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
             return fail("unpack kernel");
         sc.push(ev, "unpack");
     }
+    // Hot pixels (hot.h): the listed ones and, with p.hot_find, those this burst shows, replaced in
+    // the frames and their grey pixels before the pyramid. dhot: the list, then what hot_find adds.
+    const int hot_n0 = p.hot_count, hot_end = hot_n0 + (p.hot_find ? kHotFindMax : 0);
+    cl_mem dhot = nullptr, dhotn = nullptr;
+    if (hot_end > 0) {
+        dhot = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, static_cast<size_t>(hot_end) * 4, nullptr, &e));
+        dhotn = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, 4,
+                                        const_cast<int*>(&hot_n0), &e));
+        cl_mem dvals = sc.add(cl->CreateBuffer(g->ctx, CL_MEM_READ_WRITE, static_cast<size_t>(hot_end) * count * 2,
+                                               nullptr, &e));
+        if (!dhot || !dhotn || !dvals) return fail("hot pixel buffers");
+        if (hot_n0 > 0
+            && (e = cl->EnqueueWriteBuffer(g->q, dhot, CL_TRUE, 0, static_cast<size_t>(hot_n0) * 4, p.hot_list, 0,
+                                           nullptr, nullptr)) != CL_SUCCESS)
+            return fail("hot pixel list");
+        cl_event ev = nullptr;
+        if (p.hot_find) {
+            cl_kernel k = g->align.get("hot_find");
+            int a = 0, t = p.hot_threshold;
+            cl->SetKernelArg(k, a++, sizeof dframes, &dframes);
+            cl->SetKernelArg(k, a++, sizeof width, &width);
+            cl->SetKernelArg(k, a++, sizeof height, &height);
+            cl->SetKernelArg(k, a++, sizeof count, &count);
+            cl->SetKernelArg(k, a++, sizeof t, &t);
+            cl->SetKernelArg(k, a++, sizeof dhot, &dhot);
+            cl->SetKernelArg(k, a++, sizeof dhotn, &dhotn);
+            cl->SetKernelArg(k, a++, sizeof hot_end, &hot_end);
+            size_t gsz[2] = {static_cast<size_t>(((width - 4) / 4 + 63) / 64 * 64), static_cast<size_t>(height - 4)};
+            size_t lsz[2] = {64, 1};
+            if ((e = cl->EnqueueNDRangeKernel(g->q, k, 2, nullptr, gsz, lsz, 0, nullptr, &ev)) != CL_SUCCESS)
+                return fail("hot pixel kernel");
+            sc.push(ev, "hot find");
+        }
+        for (const char* name : {"hot_value", "hot_put", "hot_grey"}) {
+            cl_kernel k = g->align.get(name);
+            int a = 0;
+            cl->SetKernelArg(k, a++, sizeof dframes, &dframes);
+            cl->SetKernelArg(k, a++, sizeof width, &width);
+            cl->SetKernelArg(k, a++, sizeof height, &height);
+            cl->SetKernelArg(k, a++, sizeof count, &count);
+            cl->SetKernelArg(k, a++, sizeof dhot, &dhot);
+            cl->SetKernelArg(k, a++, sizeof dhotn, &dhotn);
+            cl->SetKernelArg(k, a++, sizeof hot_n0, &hot_n0);
+            cl->SetKernelArg(k, a++, sizeof hot_end, &hot_end);
+            if (name[4] == 'g') {
+                cl->SetKernelArg(k, a++, sizeof dgpar, &dgpar);
+                cl->SetKernelArg(k, a++, sizeof dgrey[0], &dgrey[0]);
+                cl->SetKernelArg(k, a++, sizeof lp[0], &lp[0]);
+                cl->SetKernelArg(k, a++, sizeof lfs[0], &lfs[0]);
+            } else {
+                cl->SetKernelArg(k, a++, sizeof dvals, &dvals);
+            }
+            size_t gsz[2] = {static_cast<size_t>(hot_end), static_cast<size_t>(count)};
+            if ((e = cl->EnqueueNDRangeKernel(g->q, k, 2, nullptr, gsz, nullptr, 0, nullptr, &ev)) != CL_SUCCESS)
+                return fail("hot pixel kernel");
+            sc.push(ev, "hot fix");
+        }
+    }
     for (int l = 1; l < kLevels; l++) {
         int a = 0, f = kFactor[l];
         cl->SetKernelArg(kdown, a++, sizeof dgrey[l - 1], &dgrey[l - 1]);
@@ -1448,6 +1588,20 @@ bool merge_packed_gpu(const PackedFrames& pf, const MergeInput* meta, int count,
     if ((e = cl->EnqueueReadBuffer(g->q, dfield[0], CL_TRUE, 0, offs.size() * 2, offs.data(), 0, nullptr, nullptr))
         != CL_SUCCESS)
         return fail("field read");
+    // The hot pixels this burst shows, unless too many were found.
+    if (p.hot_find) {
+        int total = 0;
+        if ((e = cl->EnqueueReadBuffer(g->q, dhotn, CL_TRUE, 0, 4, &total, 0, nullptr, nullptr)) != CL_SUCCESS)
+            return fail("hot pixel read");
+        st.hot_found.clear();
+        if (total > hot_n0 && total <= hot_end) {
+            st.hot_found.resize(total - hot_n0);
+            if ((e = cl->EnqueueReadBuffer(g->q, dhot, CL_TRUE, static_cast<size_t>(hot_n0) * 4, st.hot_found.size() * 4,
+                                           st.hot_found.data(), 0, nullptr, nullptr)) != CL_SUCCESS)
+                return fail("hot pixel read");
+            std::sort(st.hot_found.begin(), st.hot_found.end());
+        }
+    }
     double t3 = now_ms();
     st.align_ms = t3 - t2;
     st.gpu_align_ms = sc.kernel_ms(align_first);

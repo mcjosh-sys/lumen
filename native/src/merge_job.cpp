@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "dng.h"
+#include "hot.h"
 #include "lumen_core.h"
 #include "merge_cl.h"
 #include "pool.h"
@@ -48,13 +49,26 @@ std::vector<MergeInput> merge_inputs(const Burst& b, int first, int n, MergePara
 
 }  // namespace
 
-bool merge_frames(const Burst& b, const std::vector<std::vector<uint16_t>>& raw, int first, MergeParams mp,
+bool merge_frames(const Burst& b, std::vector<std::vector<uint16_t>>& raw, int first, MergeParams mp,
                   MergeRun* run) {
     int n = static_cast<int>(raw.size());
     if (n < 1 || first < 0 || first + n > b.count) return false;
     std::vector<MergeInput> in = merge_inputs(b, first, n, &mp, run);
+    // Hot pixels: the listed ones and those this burst shows, as merge_packed_gpu does.
+    const double t0 = now_ms();
+    std::vector<uint16_t*> fp(n);
+    for (int k = 0; k < n; k++) fp[k] = raw[k].data();
+    std::vector<int32_t> found, fix(mp.hot_list, mp.hot_list + mp.hot_count);
+    if (mp.hot_find) {
+        found = hot_find(fp.data(), n, b.width, b.height, mp.hot_threshold, mp.threads);
+        fix.insert(fix.end(), found.begin(), found.end());
+    }
+    hot_fix(fp.data(), n, b.width, b.height, fix.data(), fix.size());
+    const double hot_ms = now_ms() - t0;
     for (int k = 0; k < n; k++) in[k].raw = raw[k].data();
     if (!merge_bayer(b.width, b.height, in.data(), n, mp, run->out.data(), &run->stats)) return false;
+    run->stats.hot_found = std::move(found);
+    run->stats.hot_ms = hot_ms;
     run->ref = first + run->stats.ref;
     return true;
 }
@@ -155,7 +169,8 @@ extern "C" LUMEN_API void lumen_merge_release(void) { merge_gpu_release(); }
 extern "C" LUMEN_API const char* lumen_merge_result_keys(void) { return kMergeResultKeys; }
 
 extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const char* manifest, size_t manifest_len,
-                                           const char* path, const char* software, int threads, int flags) {
+                                           const char* path, const char* software, int threads, int flags,
+                                           const char* hot_dir) {
     double t0 = now_ms();
     Burst b;
     std::string err;
@@ -163,6 +178,16 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
     MergeParams mp;
     mp.threads = threads;
     mp.gpu = (flags & LUMEN_MERGE_CPU) == 0;
+    // Hot pixels: the camera's list, and those this burst shows if the camera moved.
+    HotStore hot;
+    std::string hot_path, hot_error;
+    std::vector<int32_t> listed;
+    if (hot_dir && *hot_dir) {
+        hot_path = hot_store_path(hot_dir, b);
+        if (hot.load(hot_path, b.width, b.height, &hot_error)) listed = hot.listed();
+        else hot_path.clear();   // left as it is
+    }
+    hot_params(b, 0, count, listed, &mp);
     MergeRun run;
     bool merged = false;
     std::string import_error;
@@ -201,6 +226,21 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
     const MergeStats& st = run.stats;
     char buf[512];
     std::string report;
+    if (!hot_path.empty() && mp.hot_find) {
+        hot.learn(st.hot_found);
+        if (!hot.save(hot_path, &hot_error)) hot_path.clear();
+    }
+    if (mp.hot_find) {
+        snprintf(buf, sizeof buf, "; hot pixels %zu listed, %zu found", listed.size(), st.hot_found.size());
+    } else {
+        snprintf(buf, sizeof buf, "; hot pixels %zu listed%s", listed.size(), count >= 4 ? " (image still)" : "");
+    }
+    std::string hot_report = buf;
+    if (!hot_path.empty()) {
+        snprintf(buf, sizeof buf, ", %zu now from %d bursts", hot.listed().size(), hot.bursts());
+        hot_report += buf;
+    }
+    if (!hot_error.empty()) hot_report += " (list: " + hot_error + ")";
     if (st.gpu_align) {
         snprintf(buf, sizeof buf,
                  "ok: %d frames, reference %d; %s %.0f ms, merge %.0f ms all on the GPU (%s %.0f, unpack %.0f, "
@@ -218,7 +258,7 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
             report += buf;
         }
         if (!import_error.empty()) report += "; pool import failed: " + import_error;
-        return dup(report);
+        return dup(report + hot_report);
     }
     snprintf(buf, sizeof buf,
              "ok: %d frames, reference %d; unpack %.0f ms, merge %.0f ms (align %.0f, %s %.0f), DNG %.0f ms",
@@ -237,5 +277,5 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
         report += "; GPU unavailable: " + st.gpu_error;
     }
     if (st.gpu && !st.gpu_error.empty()) report += "; full GPU pipeline failed: " + st.gpu_error;
-    return dup(report);
+    return dup(report + hot_report);
 }

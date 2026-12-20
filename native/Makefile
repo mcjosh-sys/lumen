@@ -13,11 +13,11 @@ CXX := clang++
 TARGET := --target=aarch64-linux-android33
 CXXFLAGS := $(TARGET) -std=c++17 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	-ffunction-sections -fdata-sections -Iinclude
-SRCS := src/core.cpp src/cl_loader.cpp src/pool.cpp src/merge.cpp src/merge_cl.cpp src/merge_job.cpp src/dng.cpp src/lbf.cpp \
-	src/json.cpp
+SRCS := src/core.cpp src/cl_loader.cpp src/pool.cpp src/merge.cpp src/merge_cl.cpp src/merge_job.cpp src/hot.cpp src/dng.cpp \
+	src/lbf.cpp src/json.cpp
 # lumen-cli only: development renders (zlib for PNG, Termux's libz).
 CLI_SRCS := src/cli.cpp src/preview.cpp
-HDRS := include/lumen_core.h src/cl_loader.h src/lbf.h src/json.h src/preview.h src/merge.h src/merge_cl.h src/merge_job.h src/dng.h src/pool.h
+HDRS := include/lumen_core.h src/cl_loader.h src/lbf.h src/json.h src/preview.h src/merge.h src/merge_cl.h src/merge_job.h src/hot.h src/dng.h src/pool.h
 
 .PHONY: lib cli clean
 lib: $(LIBDIR)/liblumen.so $(LIBDIR)/libc++_shared.so
