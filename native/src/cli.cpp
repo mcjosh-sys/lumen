@@ -4,17 +4,25 @@
 //   lumen-cli pool [count bytes [dir]]          (default 8 15000000 $TMPDIR: 8 RAW10 frames)
 //   lumen-cli info <burst.lbf>                  burst summary (docs/lbf.md)
 //   lumen-cli render <burst.lbf> <frame> <out.png> [render options]
-//   lumen-cli merge <burst.lbf> <out-prefix> [--ref i] [--frames n] [--c x] [--threads t] [--cpu] [render options]
+//   lumen-cli merge <burst.lbf> <out-prefix> [--ref i] [--frames n] [--c x] [--threads t] [--cpu] [hot options]
+//                   [render options]
 //       align and merge (roadmap 4.1); writes <out-prefix>-merged.png and <out-prefix>-ref.png
-//   lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu] [--single i]
+//   lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu] [hot options]
+//                 [--single i]
 //       merged DNG (or one frame, --single, -1 = newest) like the app's Merge mode
 //   lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r] [--pool[-gpu]]
-//                        [--no-cpu] [--plain]
-//       the GPU pipeline against the CPU merge: timings, reference, offsets and output difference;
-//       --pool: the GPU reads the frames from AHardwareBuffers like the app's pool (CPU-only usage;
-//       --pool-gpu with GPU usage), imported without a copy; --no-cpu: only the GPU runs, timed;
-//       --plain: the merge kernel without statistics, as the app runs it (nothing to compare)
+//                        [--no-cpu] [--plain] [hot options]
+//       the GPU pipeline against the CPU merge: timings, reference, offsets, hot pixels found and
+//       output difference; --pool: the GPU reads the frames from AHardwareBuffers like the app's
+//       pool (CPU-only usage; --pool-gpu with GPU usage), imported without a copy; --no-cpu: only
+//       the GPU runs, timed; --plain: the merge kernel without statistics, as the app runs it
+//       (nothing to compare)
+//   lumen-cli hot <dir> <burst.lbf>...
+//       learns hot pixels from bursts into the camera's list in dir, as the app's merges do
 // The merge runs entirely on the GPU (OpenCL) when it is available; --cpu forces the CPU version.
+// Hot options (native/src/hot.h): the merge replaces the hot pixels the burst shows if the camera
+//   moved; --hot <dir> also those of the camera's list in dir, which merge and dng then update (the
+//   app keeps it in files/calibration); --no-hot replaces none.
 // LUMEN_CL_CACHE=<dir> keeps the compiled GPU kernels there between runs; LUMEN_CL_PROFILE=1 prints
 // each GPU kernel's time to stderr.
 // Render options: --full (bilinear, full resolution; default 2x2 half resolution),
@@ -33,6 +41,7 @@
 #include "lbf.h"
 #include "lumen_core.h"
 #include "dng.h"
+#include "hot.h"
 #include "merge.h"
 #include "merge_cl.h"
 #include "merge_job.h"
@@ -48,11 +57,12 @@ static int usage() {
             "       lumen-cli render <burst.lbf> <frame> <out.png> [--full] [--crop x,y,w,h] [--ev s]\n"
             "                 [--no-boost] [--no-rotate] [--no-shading]\n"
             "       lumen-cli merge <burst.lbf> <out-prefix> [--ref i] [--frames n] [--c x] [--threads t] [--cpu]\n"
-            "                 [render options]\n"
+            "                 [--hot dir | --no-hot] [render options]\n"
             "       lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu]\n"
-            "                 [--single i]\n"
+            "                 [--hot dir | --no-hot] [--single i]\n"
             "       lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r]"
-            " [--pool | --pool-gpu] [--no-cpu] [--plain]\n");
+            " [--pool | --pool-gpu] [--no-cpu] [--plain] [--hot dir | --no-hot]\n"
+            "       lumen-cli hot <dir> <burst.lbf>...\n");
     return 2;
 }
 
@@ -72,6 +82,58 @@ static bool render_options(int argc, char** argv, int first, RenderOptions* o) {
         }
     }
     return true;
+}
+
+// Hot-pixel options: --hot <dir> (the camera's list there) and --no-hot.
+struct HotOptions {
+    const char* dir = nullptr;
+    bool off = false;
+    HotStore store;
+    std::string path;
+    std::vector<int32_t> listed;
+};
+
+// Takes argv[*i] (and its value) if it is a hot option.
+static bool hot_option(int argc, char** argv, int* i, HotOptions* h) {
+    if (!strcmp(argv[*i], "--no-hot")) h->off = true;
+    else if (!strcmp(argv[*i], "--hot") && *i + 1 < argc) h->dir = argv[++*i];
+    else return false;
+    return true;
+}
+
+// Sets mp's hot-pixel fields for frames first .. first + n - 1, loading the list; false if it
+// can't be read.
+static bool hot_setup(const Burst& b, int first, int n, HotOptions* h, MergeParams* mp) {
+    if (h->off) return true;
+    if (h->dir) {
+        std::string err;
+        h->path = hot_store_path(h->dir, b);
+        if (!h->store.load(h->path, b.width, b.height, &err)) {
+            fprintf(stderr, "%s\n", err.c_str());
+            return false;
+        }
+        h->listed = h->store.listed();
+    }
+    hot_params(b, first, n, h->listed, mp);
+    return true;
+}
+
+// Prints what the merge did with hot pixels and, with learn and a list, updates it.
+static void hot_report(const Burst& b, int first, int n, const MergeParams& mp, const MergeStats& st, HotOptions* h,
+                       bool learn) {
+    if (h->off) return;
+    printf("  hot pixels: %zu listed, ", h->listed.size());
+    if (mp.hot_find) printf("%zu found (image moved %.1f px)", st.hot_found.size(), burst_travel(b, first, n));
+    else if (n < 4) printf("none sought (under 4 frames)");
+    else printf("none sought (image moved %.1f px)", burst_travel(b, first, n));
+    if (st.hot_ms > 0) printf(", %.0f ms on the CPU", st.hot_ms);
+    if (learn && h->dir && mp.hot_find) {
+        std::string err;
+        h->store.learn(st.hot_found);
+        if (h->store.save(h->path, &err)) printf("; %s now lists %zu", h->path.c_str(), h->store.listed().size());
+        else printf("; %s", err.c_str());
+    }
+    printf("\n");
 }
 
 static bool load(const char* path, Burst* b) {
@@ -245,6 +307,7 @@ static bool merge_burst(const Burst& b, int first, int n, const MergeParams& mp,
 static int cmd_dng(int argc, char** argv) {
     if (argc < 4) return usage();
     MergeParams mp;
+    HotOptions hot;
     int frames_wanted = 0, single = 0;
     bool want_single = false;
     for (int i = 4; i < argc; i++) {
@@ -254,7 +317,7 @@ static int cmd_dng(int argc, char** argv) {
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) mp.threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--single") && i + 1 < argc) { single = atoi(argv[++i]); want_single = true; }
         else if (!strcmp(argv[i], "--cpu")) mp.gpu = false;
-        else return usage();
+        else if (!hot_option(argc, argv, &i, &hot)) return usage();
     }
     Burst b;
     if (!load(argv[2], &b)) return 1;
@@ -269,7 +332,8 @@ static int cmd_dng(int argc, char** argv) {
     } else {
         int n = frames_wanted > 0 ? std::min(frames_wanted, b.count) : b.count;
         MergeRun run;
-        if (!merge_burst(b, b.count - n, n, mp, &run)) return 1;
+        if (!hot_setup(b, b.count - n, n, &hot, &mp) || !merge_burst(b, b.count - n, n, mp, &run)) return 1;
+        hot_report(b, b.count - n, n, mp, run.stats, &hot, true);
         data = std::move(run.out);
         meta_frame = run.ref;
         o.frames_merged = n;
@@ -288,6 +352,7 @@ static int cmd_merge(int argc, char** argv) {
     if (argc < 4) return usage();
     MergeParams mp;
     mp.stats = true;
+    HotOptions hot;
     int frames_wanted = 0;
     std::vector<char*> rest = {argv[0], argv[1], argv[2], argv[3], argv[3]};
     for (int i = 4; i < argc; i++) {
@@ -296,7 +361,7 @@ static int cmd_merge(int argc, char** argv) {
         else if (!strcmp(argv[i], "--c") && i + 1 < argc) mp.temporal = static_cast<float>(atof(argv[++i]));
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) mp.threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cpu")) mp.gpu = false;
-        else rest.push_back(argv[i]);
+        else if (!hot_option(argc, argv, &i, &hot)) rest.push_back(argv[i]);
     }
     RenderOptions o;
     if (!render_options(static_cast<int>(rest.size()), rest.data(), 5, &o)) return usage();
@@ -305,7 +370,8 @@ static int cmd_merge(int argc, char** argv) {
     int n = frames_wanted > 0 ? std::min(frames_wanted, b.count) : b.count;
     int first = b.count - n;   // the newest n frames
     MergeRun run;
-    if (!merge_burst(b, first, n, mp, &run)) return 1;
+    if (!hot_setup(b, first, n, &hot, &mp) || !merge_burst(b, first, n, mp, &run)) return 1;
+    hot_report(b, first, n, mp, run.stats, &hot, true);
     std::vector<float>& merged = run.out;
     std::vector<float> reff = frame_float(b, run.ref);
     double nr = green_noise(b, reff.data(), o), nm = green_noise(b, merged.data(), o);
@@ -330,6 +396,7 @@ static int cmd_mergecheck(int argc, char** argv) {
     if (argc < 3) return usage();
     MergeParams mp;
     mp.stats = true;
+    HotOptions hot;
     int frames_wanted = 0, runs = 3, pool_gpu = -1;
     bool cpu_too = true;
     for (int i = 3; i < argc; i++) {
@@ -342,12 +409,13 @@ static int cmd_mergecheck(int argc, char** argv) {
         else if (!strcmp(argv[i], "--c") && i + 1 < argc) mp.temporal = static_cast<float>(atof(argv[++i]));
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) mp.threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--runs") && i + 1 < argc) runs = std::max(1, atoi(argv[++i]));
-        else return usage();
+        else if (!hot_option(argc, argv, &i, &hot)) return usage();
     }
     Burst b;
     if (!load(argv[2], &b)) return 1;
     int n = frames_wanted > 0 ? std::min(frames_wanted, b.count) : b.count;
     int first = b.count - n;
+    if (!hot_setup(b, first, n, &hot, &mp)) return 1;
     size_t npx = static_cast<size_t>(b.width) * b.height;
     MergeRun cpu, gpu;
     if (cpu_too) {
@@ -359,6 +427,7 @@ static int cmd_mergecheck(int argc, char** argv) {
         if (!merge_frames(b, raw, first, mp, &cpu)) return 1;
         printf("CPU: reference %d; unpack %.0f ms (one thread), grey %.0f ms, align %.0f ms, merge %.0f ms\n", cpu.ref,
                unpack_ms, cpu.stats.gray_ms, cpu.stats.align_ms, cpu.stats.merge_ms);
+        hot_report(b, first, n, mp, cpu.stats, &hot, false);
     }
     mp.gpu = true;
     const std::vector<const uint8_t*> packed = packed_frames(b, first, n);
@@ -401,12 +470,20 @@ static int cmd_mergecheck(int argc, char** argv) {
         }
         printf("GPU run %d: reference %d, %.0f ms in all\n", r + 1, gpu.ref, total);
         print_gpu(gpu.stats);
+        if (r == 0) hot_report(b, first, n, mp, gpu.stats, &hot, false);
     }
     if (!cpu_too || !mp.stats) return 0;   // --plain keeps no offsets to compare
     bool ok = true;
     if (gpu.ref != cpu.ref) {
         printf("reference: MISMATCH, CPU %d, GPU %d (the rest compares different merges)\n", cpu.ref, gpu.ref);
         ok = false;
+    }
+    // Hot pixels found, exactly.
+    if (cpu.stats.hot_found != gpu.stats.hot_found) {
+        printf("hot pixels found: MISMATCH, CPU %zu, GPU %zu\n", cpu.stats.hot_found.size(), gpu.stats.hot_found.size());
+        ok = false;
+    } else if (mp.hot_find) {
+        printf("hot pixels found: the same %zu\n", cpu.stats.hot_found.size());
     }
     // Tile offsets, exactly.
     const std::vector<int16_t>& oc = cpu.stats.offsets;
@@ -459,6 +536,48 @@ static int cmd_mergecheck(int argc, char** argv) {
     return ok ? 0 : 1;
 }
 
+// lumen-cli hot <dir> <burst.lbf>...: what each burst shows, learned into the camera's list in dir
+// as the app's merges do (all of a burst's frames).
+static int cmd_hot(int argc, char** argv) {
+    if (argc < 4) return usage();
+    for (int a = 3; a < argc; a++) {
+        Burst b;
+        if (!load(argv[a], &b)) return 1;
+        HotOptions h;
+        h.dir = argv[2];
+        MergeParams mp;
+        if (!hot_setup(b, 0, b.count, &h, &mp)) return 1;
+        const char* base = strrchr(argv[a], '/');
+        printf("%s: %d frames, ISO %d, %.1f ms, image moved %.1f px: ", base ? base + 1 : argv[a], b.count,
+               b.frames[0].iso, b.frames[0].exposure_ns / 1e6, burst_travel(b, 0, b.count));
+        if (!mp.hot_find) {
+            printf("none sought (%s); %zu listed\n", b.count < 4 ? "under 4 frames" : "too little", h.listed.size());
+            continue;
+        }
+        const size_t npx = static_cast<size_t>(b.width) * b.height;
+        std::vector<std::vector<uint16_t>> raw(b.count, std::vector<uint16_t>(npx));
+        std::vector<const uint16_t*> fp(b.count);
+        for (int k = 0; k < b.count; k++) {
+            unpack_frame(b, k, raw[k].data());
+            fp[k] = raw[k].data();
+        }
+        const double t0 = now_ms();
+        const std::vector<int32_t> found = hot_find(fp.data(), b.count, b.width, b.height, mp.hot_threshold, 0);
+        const double ms = now_ms() - t0;
+        size_t known = 0;
+        for (int32_t k : found) known += std::binary_search(h.listed.begin(), h.listed.end(), k);
+        h.store.learn(found);
+        std::string err;
+        if (!h.store.save(h.path, &err)) {
+            fprintf(stderr, "%s\n", err.c_str());
+            return 1;
+        }
+        printf("%zu found above %d (%zu listed already) in %.0f ms; the list now has %zu of %zu pixels seen\n",
+               found.size(), mp.hot_threshold, known, ms, h.store.listed().size(), h.store.size());
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     merge_gpu_cache(getenv("LUMEN_CL_CACHE"));
@@ -467,6 +586,7 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[1], "merge")) return cmd_merge(argc, argv);
     if (!strcmp(argv[1], "dng")) return cmd_dng(argc, argv);
     if (!strcmp(argv[1], "mergecheck")) return cmd_mergecheck(argc, argv);
+    if (!strcmp(argv[1], "hot")) return cmd_hot(argc, argv);
     char* out = nullptr;
     if (!strcmp(argv[1], "probe")) {
         out = lumen_cl_probe();

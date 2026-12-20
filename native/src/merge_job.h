@@ -23,8 +23,8 @@ struct MergeRun {
 };
 
 // Merges raw[k] = burst frame (first + k), unpacked. The newest frame sets the exposure scale and
-// the noise model; mp.ref (if >= 0) is a burst index.
-bool merge_frames(const Burst& b, const std::vector<std::vector<uint16_t>>& raw, int first, MergeParams mp,
+// the noise model; mp.ref (if >= 0) is a burst index. Hot pixels (mp.hot_*) are replaced in raw.
+bool merge_frames(const Burst& b, std::vector<std::vector<uint16_t>>& raw, int first, MergeParams mp,
                   MergeRun* run);
 
 // Merges burst frames first .. first + n - 1 from their packed bytes (packed[k] is frame first + k,

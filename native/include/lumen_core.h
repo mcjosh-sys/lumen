@@ -56,9 +56,12 @@ LUMEN_API void lumen_pool_unlock(lumen_pool* p, int index);
 // and merge and writes the result as a DNG at path. Returns a malloc'd report starting with "ok:"
 // or "error:" (release with lumen_free). threads 0 = all cores. The merge runs on the GPU (OpenCL)
 // unless flags has LUMEN_MERGE_CPU, and falls back to the CPU if the GPU fails (the report says so).
+// Hot pixels are replaced first: those the camera's list in hot_dir holds (null: no list), and
+// those the burst shows if the camera moved, which the list then counts (native/src/hot.h).
 #define LUMEN_MERGE_CPU 1
 LUMEN_API char* lumen_merge_dng(lumen_pool* p, int count, const char* manifest, size_t manifest_len,
-                                const char* path, const char* software, int threads, int flags);
+                                const char* path, const char* software, int threads, int flags,
+                                const char* hot_dir);
 // Sets up OpenCL and builds the GPU merge and alignment kernels (~1 s, once per process), so the
 // first merge does not pay for it. With cache_dir (else null), compiled kernels are kept there and
 // later processes load them in a few ms. With sizes (else 0), also makes the GPU buffers for

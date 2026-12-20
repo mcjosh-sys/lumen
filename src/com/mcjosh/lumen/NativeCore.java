@@ -59,10 +59,12 @@ final class NativeCore {
      * Merges pool buffers 0..count-1 (the frames of the LBF manifest, oldest first) with Lumen's
      * align and merge and writes a DNG at {@code path}. Returns a report starting with "ok:" or
      * "error:". {@code threads} 0 = all cores (they inherit the caller's priority). With {@code gpu}
-     * the merge runs in OpenCL, falling back to the CPU if that fails.
+     * the merge runs in OpenCL, falling back to the CPU if that fails. Hot pixels are replaced
+     * first: those the camera's list in {@code hotDir} holds (null: no list), and those the burst
+     * shows if the camera moved, which the list then counts.
      */
     static native String mergeDng(long pool, int count, byte[] manifest, String path, String software, int threads,
-            boolean gpu);
+            boolean gpu, String hotDir);
 
     /**
      * Builds the GPU merge and alignment kernels ahead of the first merge, or loads them from

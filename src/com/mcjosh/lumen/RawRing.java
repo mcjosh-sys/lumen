@@ -68,6 +68,7 @@ final class RawRing {
         File burstDir;               // LBF bursts, null = off
         MergeSink merge;             // merged DNGs, null = off
         File workDir;
+        File calibrationDir;         // this phone's calibration (the hot-pixel lists), null = none
         SensorManager sensors;
         File[] writeTestDirs = new File[0];
     }
@@ -85,6 +86,7 @@ final class RawRing {
     private final File burstDir;      // null: LBF bursts off
     private final MergeSink merge;    // null: merging off
     private final File workDir;       // temporary files (the merged DNG before it is published)
+    private final File calibrationDir; // null: no hot-pixel lists
     private final GyroRecorder gyro;  // null without a gyroscope or with bursts and merging off
     private final String app;         // "Lumen <version>" for the manifest
     // The io thread copies, writes and merges bursts. Not THREAD_PRIORITY_BACKGROUND: that moves a
@@ -150,6 +152,7 @@ final class RawRing {
         this.burstDir = c.burstDir;
         this.merge = c.merge;
         this.workDir = c.workDir;
+        this.calibrationDir = c.calibrationDir;
         // A manifest made only for merging (no LBF saved) needs only the result keys the merge reads:
         // 113 KB of JSON instead of ~910 KB, ~15 ms less to write here and 20-35 ms less to parse.
         this.resultKeys = new MetaJson.ResultKeys(c.burstDir == null && c.merge != null && NativeCore.AVAILABLE
@@ -451,7 +454,8 @@ final class RawRing {
                     File out = new File(workDir, "merge_" + stamp + ".dng");
                     long m0 = System.nanoTime();
                     String report = NativeCore.mergeDng(pool, ts.length, manifest, out.getPath(),
-                            app + " merge (" + ts.length + " frames)", 0, mergeGpu);
+                            app + " merge (" + ts.length + " frames)", 0, mergeGpu,
+                            calibrationDir != null ? calibrationDir.getPath() : null);
                     long ms = (System.nanoTime() - m0) / 1_000_000;
                     Log.i(TAG, "merge: " + report + "; total " + ms + " ms (json " + Math.round(jsonMs) + " ms: " + jsonParts + ")");
                     if (report != null && report.startsWith("ok")) merge.onMerged(out, ts.length, ms, report);
