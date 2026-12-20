@@ -250,7 +250,7 @@ final class RawRing {
         }
         held.addLast(img);
         while (held.size() > hold) held.removeFirst().close();
-        if (!snapped && poolReady && SystemClock.elapsedRealtime() - startMs >= snapshotAt * 1000L) snapshot();
+        if (snapshotAt > 0 && !snapped && poolReady && SystemClock.elapsedRealtime() - startMs >= snapshotAt * 1000L) snapshot();
     }
 
     private static long[] add(long[] a, int i, long v) {
