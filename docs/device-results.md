@@ -1385,3 +1385,106 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
     picture;
   - 60 Hz flicker (only 50 Hz was seen) and cameras other than 0;
   - a live check of exposure compensation (the UI path is the same as the HAL's).
+
+## 4.2–4.4 v0: Lumen's photo for Merge mode (2026-12-20, `lumen-cli photo`, harness `exp/merge-gpu.txt`)
+- With Lumen's AE the HAL's JPEG comes out darker (3.4), so Merge mode's picture is now rendered by
+  Lumen from the merged RAW (`ring.photo = on`, in Merge mode's recipe). The HAL's JPEG of each
+  press waits as the fallback and is saved only if the merge or the photo fails. With
+  `ring.halJpeg = on` (both harness recipes) it is also kept as `LUMEN_<time>_HAL.jpg`. The merged
+  DNG is unchanged.
+- The HAL's rendering, from a scratch tool that compares each 16x16 block's linear luminance (RAW
+  with white balance, lens shading and matrix) with the JPEG's mean over the four AE pairs of 3.4:
+  - In the wall-lamp scene a block at luminance 0.056 comes out at 107 with the HAL's AE and at 58
+    with AE off. This is the AE-driven lift 3.4 suspected.
+  - The dark corner has no lift. There the HAL's still is about twice the preview's exposure (the
+    80 ms still).
+  - The JPEG's curve has a log-log slope of about 1.8 below the key and 1.2 above it.
+  - At the renderer's key (the centre-weighted log-mean the AE uses), the HAL's own-AE JPEGs sit at
+    about 78 in dark scenes, 115–122 in dim ones and 133 in bright ones.
+- The renderer (`native/src/photo.cpp`, CPU, all cores) takes the merged Bayer and the reference
+  frame's metadata:
+  1. The mosaic gets lens shading, white balance and the boost. A value above 1.6x its brightest
+     same-colour neighbour plus 8 DN takes that neighbour's value, which removes the coloured
+     dots the merge leaves.
+  2. At half resolution, one value per 2x2 quad:
+     - Highlights: where the brightest raw channel goes from 0.8 to 1.0 of white, the quad fades to
+       grey at that channel (smoothstep), since its colour is unknown there.
+     - The key: a log2 luminance and its centre-weighted log-mean (σ 0.2, as in the AE). The scene
+       brightness is key / boost / (time × ISO).
+     - The SNR at the key, from the noise model (3.10) and the frames merged (×0.88).
+  3. Colour: R − G, B − G and the highlight lift are blurred (σ = 24 / SNR, 1–8 half-resolution
+     pixels; three box blurs). Each is divided by green plus three times the merged dark noise,
+     blurred with the same kernel. The full-resolution pass scales the ratio back by its own green.
+  4. Tone: a bilateral grid on log2 luminance (64-pixel cells, 0.5 EV bins).
+     - The gain takes the key to a display level set by the scene's brightness: 78 at 1e-4, 115 at
+       2.5e-4 and 130 at 5e-3 and above, log-linear in between.
+     - The gain is held between −1 and +2 EV, plus exposure compensation.
+     - Above 0.25 the base rolls off as x / (1 + a·x) in log terms, so that its p99.5 lands at 0.9.
+  5. Full resolution, in 32-row bands:
+     - Malvar-He-Cutler green, clamped to its four green neighbours; the colour from step 3;
+     - the forward matrix; the base and detail ratio from the grid;
+     - saturation falling by up to 0.6 as the linear luminance goes from 0.3 to 1.2;
+     - the display curve: pivot 0.14, slopes 1.8 and 1.2, a shoulder from 0.35, then sRGB, as a
+       4096-entry table;
+     - luma sharpening 0.6 × clamp((SNR − 3) / 12) with 1.5/255 coring.
+  6. JPEG: libjpeg-turbo, linked statically with its symbols hidden in `liblumen.so`, quality 95,
+     the EXIF orientation only. The app adds the shot's EXIF when it publishes the file.
+- Bugs found on the way:
+  - The first look was hazy: shadows lifted and highlights compressed from the key up. The roll-off
+    now starts at 0.25, and the toe went to slope 1.8 (the deepest shadows were 29 against the
+    HAL's 17).
+  - Levels fitted to tonefit's plain log-mean came out too dark with the renderer's
+    centre-weighted key. They were refitted on that key, and the gain cap went to +2 EV.
+  - Clipping highlights at the lowest channel's saturation turned unsaturated red in yellow lights
+    into dark outlines. The per-quad fade to grey replaced it.
+  - Colour blurred as plain differences painted the bright outline of a TV button with a saturated
+    cyan halo, with red at 0 next to it. A bright line's difference is large against its dark
+    neighbours' green. As ratios (step 3) the halo is gone, and flat noisy areas render the same:
+    mean Y 71.3 against 71.4 in the dark corner.
+  - Next to clipped lights the Malvar-He-Cutler term overshot below zero and left black dots along
+    the edges: 267 isolated dark pixels in the TV scene, 0 with the clamp. Text and fine
+    detail look the same.
+- Against the HAL's JPEG of the same press, as mean Y over the frame, with "clipped" the pixels at
+  250 and above:
+
+  | burst | ring exposed by | Lumen's photo | HAL's JPEG | r/g, b/g (Lumen / HAL) |
+  |---|---|---|---|---|
+  | `132046_486` dark corner | HAL | 70, 0.04% clipped | 77, 0.03% | 0.91, 0.92 / 0.91, 0.90 |
+  | `132210_460` dark corner | Lumen | 71, 0.05% | 26, 0.02% | 0.89, 0.88 / 0.91, 0.88 |
+  | `134627_119` wall lamp | HAL | 107, 0.00% | 109, 0.89% | 0.99, 0.87 / 1.02, 0.91 |
+  | `134549_634` wall lamp | Lumen | 109, 0.06% | 73, 0.84% | 1.08, 0.88 / 1.07, 0.86 |
+
+  - Lumen's photo comes out at the same brightness whichever AE exposed the ring. With the HAL's
+    AE it is within 7 levels of the HAL's JPEG, and the colour is within 0.04.
+  - The lamp keeps its shape, and the light panels keep their pattern where the HAL clips them.
+  - In the app, in a living room with a TV and wall lamps (scene 8.5e-3), Lumen's AE gave a photo
+    of 128–131 against the HAL's 83–90. With the HAL's AE, the photo was 113 and the HAL's own
+    JPEG 127.
+- Where the HAL still looks better:
+  - Mid-tone contrast near lights. A black lamp fixture, lit by its lamp's glare, is only 0.8 EV
+    below the wall in the RAW. The HAL renders it 45 and Lumen 130. A wider range in the grid
+    (σ 0.5 to 1.5 EV) changed only the glow.
+  - Whites in warm light are more neutral in the HAL's JPEG.
+- In the app the photo runs in the merge job after the merge, before the DNG:
+  - photo 1.16–1.94 s (statistics 282–446 ms, grid 40–119 ms, render 829–1361 ms), then the JPEG
+    99–197 ms;
+  - the whole job, from the press to the saved photo and DNG, takes 1.8–2.7 s;
+  - `lumen-cli` renders the same bursts in 0.61–0.75 s (JPEG 75–89 ms). In the app the camera runs
+    alongside, and the CPUs were at 72–76 °C.
+  - The photo is published with the press's token, so the thumbnail and the last-photo link follow
+    it. Its orientation is the EXIF tag; the pixels are not rotated.
+- The fallback, from three presses in the ring's first 1.2 s:
+  - one press found the pool not ready;
+  - one merge had a frame without a capture result;
+  - one press found the previous burst still running.
+
+  Each press saved its HAL JPEG, one picture per press. The still and the merge report on
+  different threads, so whichever finishes second settles the press, and only once: two threads
+  that both saw it complete could otherwise have saved the fallback twice.
+- Not done yet:
+  - the render on the GPU;
+  - lateral chromatic aberration (thin orange and blue edges at hard contrast);
+  - luma noise reduction (only the colour is filtered; the merge does the rest);
+  - AWB and colour (4.4): the HAL's white balance and the forward matrix are used as given;
+  - local contrast in the mid-tones;
+  - Ultra HDR (4.7) and Display P3.
