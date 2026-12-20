@@ -56,6 +56,8 @@ void load() {
             && sym(lib, "clReleaseKernel", &a.ReleaseKernel)
             && sym(lib, "clSetKernelArg", &a.SetKernelArg)
             && sym(lib, "clCreateBuffer", &a.CreateBuffer)
+            && sym(lib, "clCreateImage", &a.CreateImage)
+            && sym(lib, "clCreateSubBuffer", &a.CreateSubBuffer)
             && sym(lib, "clReleaseMemObject", &a.ReleaseMemObject)
             && sym(lib, "clEnqueueWriteBuffer", &a.EnqueueWriteBuffer)
             && sym(lib, "clEnqueueReadBuffer", &a.EnqueueReadBuffer)
