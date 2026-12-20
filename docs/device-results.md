@@ -1061,3 +1061,100 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
 
 - Next: the merge kernel (~280 ms in the app) is again the largest GPU step, but it was tuned in
   the last round. Hot pixels (3.10) are next.
+
+## 3.10: hot pixels (2026-12-20, `lumen-cli hot`, `lumen-cli mergecheck --hot`, harness `exp/merge-gpu.txt`)
+- The HAL publishes no defect map (dump:721-722) and the RAW frames are not corrected. A merge keeps
+  every hot pixel of its reference frame and fainter copies of the others' where the alignment moves
+  them, so merged DNGs showed coloured dots in dark areas.
+- Measured on the seven test bursts, which are all on camera 0 at RAW10 4000x3000: six handheld from
+  2026-12-18 and the still burst `080209_051`. A candidate is a pixel above all 8 of its same-colour
+  neighbours (2 pixels away) by more than T in every frame of a burst. The table gives the candidates
+  per burst and, before the slash, how many of them were candidates in at least 2 other bursts too:
+
+  | T (DN) | 111538 | 111541 | 111545 | 111625 | 111630 | 111647 | 080209 (still) |
+  |---|---|---|---|---|---|---|---|
+  | 4 | 528/655 | 546/663 | 338/427 | 612/796 | 528/625 | 105/119 | 744/1225 |
+  | 8 | 343/377 | 355/375 | 224/248 | 378/423 | 362/382 | 42/47 | 568/767 |
+  | 12 | 250/255 | 267/276 | 157/166 | 257/271 | 274/279 | 26/27 | 426/498 |
+  | 16 | 187/189 | 209/213 | 130/131 | 189/192 | 220/221 | 17/18 | 334/376 |
+  | 32 | 98/98 | 104/104 | 52/52 | 97/97 | 119/119 | 7/7 | 184/208 |
+
+  - The handheld bursts are ISO 2000 at 20–30 ms, except `111647`, the bright window at ISO 1309 and
+    10 ms.
+  - The defects are fixed to the sensor. 252 pixels were candidates above 8 DN in at least 4 of the
+    6 handheld bursts: 62 R, 125 G and 65 B (the Bayer ratio), with 16 of them next to another. In
+    the still burst two days later, 243 of them were still above their neighbours.
+  - Their excess is 17–31 DN (median) and up to 505–529 DN at 20–30 ms. At 10 ms it is 5 DN, and 136
+    of the 252 are not above their neighbours at all.
+  - At T = 12, 95–98% of a handheld burst's candidates were candidates in at least 2 other bursts.
+    At T = 8 this was 89–95%.
+  - The still burst has 498 candidates. 211 of them are outside the handheld set and 50 of those were
+    never above their neighbours in any handheld burst: a still camera keeps small bright points of
+    the scene on one pixel, so a still burst can't tell scene from sensor.
+- Rejected ways to tell a burst that moved from one that didn't:
+  - A local motion test per candidate: does its neighbourhood change between frames by more than
+    1.5 noise sigmas? The defects sit in flat dark areas, where nothing changes, so the test passed
+    only 0–8 of the 26–230 known ones per burst, except in the burst of a moving hand.
+  - The mean gyro rate, above 0.01 rad/s: handheld bursts give 0.032–0.096 rad/s and the phone lying
+    still 0.002. Four bursts taken on a desk at 08:26 gave 0.012–0.019 rad/s, from the vibration of
+    the harness taps, with only 2.6–3.5 px of image travel. One of them (`082618_500`) had 42
+    candidates outside the handheld set, 11 of them never above their neighbours in a handheld burst.
+- Kept:
+  - A burst moved if the image travelled at least 4 px. The travel is the larger range of the gyro's
+    integrated rotation about the device's x or y axis over the frames, times the focal length from
+    `android.lens.intrinsicCalibration` (2838 px). Handheld bursts travel 9–35 px, the still burst
+    0.2 px, the 08:26 desk bursts 2.6–3.5 px and the 11:44 desk bursts 6.9 and 43.5 px.
+  - In such a burst of at least 4 frames, the candidates at T = (white − black) / 80, which is 12 DN
+    for 10-bit data, are hot. If there are more than 16384, there are none: that is a scene.
+  - Each hot pixel is replaced in every frame, before the alignment and the merge, with the median of
+    its 8 same-colour neighbours: the mean of the middle two, rounded up. The neighbours are read
+    before any pixel is replaced, so the order of the list doesn't matter, and pixels within 2 of the
+    edge are left alone.
+  - A list per camera and frame size, `files/calibration/hot-<camera>-<w>x<h>.txt` in the app's data,
+    counts how many moving bursts found each pixel. Pixels found in 2 bursts are listed and replaced
+    in every later merge, including still bursts and short exposures where they are too faint to
+    find. The file holds at most 100000 pixels; past that, the unlisted ones found longest ago go.
+- On the GPU, four kernels run after the unpack, in the alignment program:
+  - `hot_find` covers 4 pixels per work item with `vload8` reads and appends what it finds after the
+    listed pixels through an atomic counter. It takes 2.2 ms; at one pixel per work item it took
+    7.8 ms.
+  - `hot_value` computes the replacements with a sorting network. A private array had been placed
+    in local memory.
+  - `hot_put` writes them, and `hot_grey` recomputes the grey level of their 2x2 blocks for the
+    pyramid.
+  - The three fix kernels together take 0.7 ms, so the GPU path adds about 3 ms per shot. The CPU
+    path takes 18–25 ms (`lumen-cli`, 8 threads).
+  - The GPU finds the same pixels as the CPU and the merged output is unchanged at 0.000427 DN at
+    most. Checked on all seven bursts, with and without a list, with `--pool` and with 3 frames
+    (no finding, list only), and again after the travel gate.
+- Isolated dots in the merged output, meaning pixels above all 8 same-colour neighbours by more than
+  8 / 16 / 32 DN. The list is the 291 pixels learned from the six handheld bursts:
+
+  | Burst | No correction | This burst's finding | List and finding |
+  |---|---|---|---|
+  | 111538 | 353 / 119 / 44 | 195 / 44 / 10 | 194 / 44 / 10 |
+  | 111541 | 432 / 167 / 81 | 210 / 52 / 16 | 201 / 51 / 16 |
+  | 111545 | 1233 / 393 / 147 | 1120 / 352 / 130 | 1110 / 352 / 130 |
+  | 111625 | 467 / 153 / 64 | 230 / 29 / 2 | 219 / 29 / 2 |
+  | 111630 | 269 / 86 / 36 | 71 / 17 / 6 | 70 / 17 / 6 |
+  | 111647 (bright window) | 8516 / 4034 / 1291 | 8500 / 4026 / 1285 | 8493 / 4025 / 1285 |
+  | 080209 (still) | 2120 / 666 / 266 | none sought | 1763 / 423 / 99 |
+
+  - In the four other dim handheld bursts the dots above 16 DN fall 2.7–5.3x and those above 32 DN
+    4–30x. `111545` and `111647` start with far more dots and keep most of them, presumably scene
+    detail (not checked).
+  - In 128x128 crops of the merge, a blue defect at (1175, 1216) that reads 673 against neighbours
+    of at most 69 is gone, both still (from the list) and handheld (found).
+  - T = 8 (a test build) found 36–56% more per burst and listed 405 pixels against 291. It removed few
+    more dots (111625 above 16 DN: 29 → 27; 080209: 423 → 396), so T stays at 12.
+- Learning with `lumen-cli hot` over all 13 bursts in time order:
+  - The six handheld bursts listed 291 pixels.
+  - The still burst and the 08:26 desk bursts were not searched.
+  - The 11:44 desk bursts found 315 and 336 pixels and took the list to 350 of 471 seen.
+- In the app (Merge mode, 4 presses, no list at the start):
+  - The first press was still (0 listed). The others found 400, 406 and 435 pixels, more than the
+    2026-12-18 bursts did (the reason wasn't checked).
+  - The list held 323 pixels after 2 moving bursts and 383 after 3. 307 of the 350 that `lumen-cli`
+    listed are among them.
+  - The merge step took 480–505 ms and the job 556–616 ms, including 42–119 ms of DNG writing. The
+    ring dropped 10 frames in 29 s.
