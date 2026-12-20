@@ -199,18 +199,73 @@ final class CameraController {
         this.cacheDir = app.getCacheDir();
     }
 
-    /** Merge mode: publishes the ring's merged DNGs (called on the ring's io thread). */
+    /**
+     * Merge mode with Lumen's photo: what a press has produced so far. Its HAL JPEG waits here for
+     * the merge, and is saved only if the merge or the photo fails. Guarded by {@link #presses}.
+     */
+    private static final class Press {
+        final int token;
+        final long createdMs;
+        ShotInfo shot;        // for the photo's EXIF: the press's, then the still's (with its result)
+        byte[] halJpeg;       // the HAL's JPEG once it is in
+        boolean stillDone;    // the still came in (or never will)
+        Boolean photoOk;      // null: merging; then whether Lumen's photo was saved
+        Press(int token, ShotInfo shot) {
+            this.token = token;
+            this.shot = shot;
+            this.createdMs = System.currentTimeMillis();
+        }
+    }
+    private final java.util.Map<Integer, Press> presses = new java.util.HashMap<>();
+
+    /** Acts on what press p has once both its still and its merge are in (either thread). */
+    private void settle(Press p) {
+        byte[] fallback = null;
+        synchronized (presses) {
+            // The still and the merge can both see the press complete: only the first claims it.
+            if (p.photoOk == null || !p.stillDone || presses.remove(p.token) != p) return;
+            if (p.halJpeg != null) {
+                if (!p.photoOk) fallback = p.halJpeg;
+                else if (exp.ringHalJpeg) saver.saveJpegCopy(p.halJpeg, "_HAL");
+            }
+        }
+        if (fallback != null) saver.saveJpeg(fallback, p.token);
+    }
+
+    /** Merge mode: publishes the ring's merged DNGs and photos (called on the ring's io thread). */
     private final RawRing.MergeSink mergeSink = new RawRing.MergeSink() {
         @Override public void onMergeStarted(int frames) {
             listener.onNotice("Merging " + frames + " frames…");
         }
-        @Override public void onMerged(File dng, int frames, long elapsedMs, String report) {
+        @Override public void onMerged(File dng, File jpeg, int frames, long elapsedMs, String report, int id) {
+            Press p;
+            ShotInfo shot;
+            synchronized (presses) {
+                p = presses.get(id);
+                shot = p != null ? p.shot : null;
+            }
+            if (p != null) {
+                if (jpeg != null) saver.savePhoto(jpeg, shot, p.token);
+                synchronized (presses) { p.photoOk = jpeg != null; }
+                if (jpeg == null) listener.onNotice("Lumen photo failed, keeping the HAL's JPEG");
+                settle(p);
+            } else if (jpeg != null) {
+                jpeg.delete();
+            }
+            final boolean photo = jpeg != null;
             saver.saveFile(dng, "_MERGE", "dng", "image/x-adobe-dng", uri -> listener.onNotice(uri != null
-                    ? String.format(Locale.US, "Merged DNG saved (%d frames, %.1f s)", frames, elapsedMs / 1000.0)
+                    ? String.format(Locale.US, "Merged %s saved (%d frames, %.1f s)", photo ? "photo and DNG" : "DNG",
+                            frames, elapsedMs / 1000.0)
                     : "Merged DNG could not be saved"));
         }
-        @Override public void onMergeFailed(String message) {
+        @Override public void onMergeFailed(String message, int id) {
             listener.onNotice(message);
+            Press p;
+            synchronized (presses) {
+                p = presses.get(id);
+                if (p != null) p.photoOk = false;
+            }
+            if (p != null) settle(p);
         }
     };
 
@@ -401,9 +456,20 @@ final class CameraController {
 
     private void startCapture() {
         shotOrientation = jpegOrientation();
-        // E23 bursts: the ring's held frames are from before the press (zero shutter lag).
-        if (ring != null) ring.burst(android.os.SystemClock.elapsedRealtimeNanos(), shotOrientation, System.currentTimeMillis());
         pendingCapture = CAPTURE_SEQ.incrementAndGet();
+        // E23 bursts: the ring's held frames are from before the press (zero shutter lag).
+        if (ring != null) {
+            long now = System.currentTimeMillis();
+            if (photoFromMerge()) {
+                synchronized (presses) {
+                    // A press whose still never came (a lost capture) is dropped after a minute.
+                    presses.values().removeIf(p -> now - p.createdMs > 60_000);
+                    presses.put(pendingCapture, new Press(pendingCapture,
+                            new ShotInfo(lens, shotOrientation, now, ShotInfo.PROGRAM_AUTO)));
+                }
+            }
+            ring.burst(android.os.SystemClock.elapsedRealtimeNanos(), shotOrientation, now, pendingCapture);
+        }
         listener.onBusy(pendingCapture, "");
         armWatchdog(manualShutter() ? manualExposureNs : 0);
         afTriggered = false;
@@ -652,6 +718,7 @@ final class CameraController {
                 c.snapshotAt = exp.ringSnapshot;
                 c.burstDir = exp.ringBurst ? new File(experimentFile.getParentFile(), "bursts") : null;
                 c.merge = exp.ringMerge ? mergeSink : null;
+                c.photo = exp.ringPhoto;
                 c.poolGpu = exp.ringGpu;
                 c.mergeGpu = exp.ringMergeGpu;
                 c.workDir = cacheDir;
@@ -821,6 +888,11 @@ final class CameraController {
 
     private boolean lumenAe() {
         return aeExposureNs != null;
+    }
+
+    /** Merge mode's picture is Lumen's photo of the merge (the HAL's JPEG is the fallback). */
+    private boolean photoFromMerge() {
+        return ring != null && exp.ringMerge && exp.ringPhoto && NativeCore.AVAILABLE;
     }
 
     /** Lumen's AE decided new values (camera thread): the preview requests them from now on. */
@@ -1333,7 +1405,18 @@ final class CameraController {
             ByteBuffer buf = img.getPlanes()[0].getBuffer();
             byte[] data = new byte[buf.remaining()];
             buf.get(data);
-            saver.saveJpeg(data, token);
+            Press press;
+            synchronized (presses) {
+                press = presses.get(token);
+                if (press != null) {
+                    // Lumen's photo of the merge is this press's picture: the HAL's waits as its fallback.
+                    press.halJpeg = data;
+                    press.shot = shot;
+                    press.stillDone = true;
+                }
+            }
+            if (press != null) settle(press);
+            else saver.saveJpeg(data, token);
             // A HAL JPEG is small and already encoded: re-arm the shutter now rather than after the
             // write (a press before this shot's result arrives is queued, see takePicture). With RAW
             // on, wait for the save so the DNG of this shot is not cut off.

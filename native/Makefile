@@ -14,10 +14,13 @@ TARGET := --target=aarch64-linux-android33
 CXXFLAGS := $(TARGET) -std=c++17 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
 	-ffunction-sections -fdata-sections -Iinclude
 SRCS := src/core.cpp src/ae.cpp src/cl_loader.cpp src/pool.cpp src/merge.cpp src/merge_cl.cpp src/merge_job.cpp src/hot.cpp src/noise.cpp src/dng.cpp \
-	src/lbf.cpp src/json.cpp
+	src/photo.cpp src/lbf.cpp src/json.cpp
 # lumen-cli only: development renders (zlib for PNG, Termux's libz).
 CLI_SRCS := src/cli.cpp src/preview.cpp
-HDRS := include/lumen_core.h src/ae.h src/cl_loader.h src/lbf.h src/json.h src/preview.h src/merge.h src/merge_cl.h src/merge_job.h src/hot.h src/noise.h src/dng.h src/pool.h
+# libjpeg-turbo, linked statically into both (Termux package libjpeg-turbo-static); liblumen.so
+# keeps its symbols hidden.
+JPEG := $(PREFIX)/lib/libjpeg.a
+HDRS := include/lumen_core.h src/ae.h src/cl_loader.h src/lbf.h src/json.h src/preview.h src/merge.h src/merge_cl.h src/merge_job.h src/hot.h src/noise.h src/dng.h src/photo.h src/pool.h
 
 .PHONY: lib cli clean
 lib: $(LIBDIR)/liblumen.so $(LIBDIR)/libc++_shared.so
@@ -29,7 +32,7 @@ $(LIBDIR)/liblumen.so: $(SRCS) src/jni.cpp $(HDRS)
 	mkdir -p $(LIBDIR)
 	$(CXX) $(CXXFLAGS) -fPIC -fvisibility=hidden -shared -o $@ $(SRCS) src/jni.cpp \
 		-Wl,-soname,liblumen.so -Wl,--no-undefined -Wl,--gc-sections -Wl,-z,max-page-size=16384 \
-		-Wl,--build-id=sha1 -ldl
+		-Wl,--build-id=sha1 -Wl,--exclude-libs,ALL $(JPEG) -ldl
 	patchelf --remove-rpath $@
 
 $(LIBDIR)/libc++_shared.so: $(PREFIX)/lib/libc++_shared.so
@@ -46,7 +49,7 @@ $(CLI): $(CLI).bin
 	printf '#!$(PREFIX)/bin/sh\nLD_PRELOAD=$(PREFIX)/lib/libc++_shared.so LD_LIBRARY_PATH=/vendor/lib64 exec %s "$$@"\n' '$(CLI).bin' > $@
 	chmod 755 $@
 $(CLI).bin: $(SRCS) $(CLI_SRCS) $(HDRS)
-	$(CXX) $(CXXFLAGS) -fPIE -pie -o $@ $(SRCS) $(CLI_SRCS) -ldl -lz
+	$(CXX) $(CXXFLAGS) -fPIE -pie -o $@ $(SRCS) $(CLI_SRCS) $(JPEG) -ldl -lz
 
 clean:
 	rm -rf $(LIBDIR) $(CLI) $(CLI).bin

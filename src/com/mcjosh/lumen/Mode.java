@@ -97,10 +97,11 @@ enum Mode {
 
     /**
      * Main camera, Lumen's own multi-frame merge (roadmap 4.1): a RAW10 ring on the preview request
-     * keeps the newest 8 frames; each press saves the HAL's single-frame JPEG and merges the 8
-     * frames from before the press into a DNG (RawRing, liblumen.so). Lumen's AE exposes the frames
+     * keeps the newest 8 frames; each press merges the 8 frames from before the press into a DNG
+     * and renders Lumen's photo of it (RawRing, liblumen.so, native/src/photo.h). The HAL's
+     * single-frame JPEG is saved only if that fails. Lumen's AE exposes the frames
      * (native/src/ae.h): highlights kept in the RAW, brightness from the post-RAW boost. The lens
-     * shading map is requested for the DNG's GainMap.
+     * shading map is requested for the DNG's GainMap and the photo.
      */
     private static final String MERGE_MAIN =
             "ring = on\n"
@@ -111,6 +112,7 @@ enum Mode {
             + "ring.snapshot = 0\n"
             + "ring.merge = on\n"
             + "ring.ae = on\n"
+            + "ring.photo = on\n"
             + "preview.android.statistics.lensShadingMapMode:byte = 1\n";
 
     /** Main camera, MIUI manual mode; the manual ISO/shutter keys are added per shot. */

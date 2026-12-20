@@ -49,6 +49,11 @@ import java.util.Locale;
  * ring.merge   = on                          each shutter press also merges the held frames into a
  *                                             DNG in DCIM/Lumen (Merge mode)
  * ring.mergeGpu = off                        merge on the CPU instead of the GPU (OpenCL; default on)
+ * ring.photo   = on                          with ring.merge: the photo is Lumen's JPEG of the merge
+ *                                             (native/src/photo.h); the HAL's JPEG of the press is
+ *                                             saved only if the merge or the photo fails
+ * ring.halJpeg = on                          with ring.photo: also save the HAL's JPEG of each press
+ *                                             as LUMEN_<time>_HAL.jpg (for comparisons)
  * ring.ae      = on                          Lumen's auto exposure from the ring's RAW10 frames
  *                                             (native/src/ae.h) instead of the HAL's: preview and
  *                                             stills get its exposure, ISO and post-RAW boost
@@ -130,6 +135,7 @@ final class Experiment {
     boolean ringBurst, ringMerge, ringGpu;
     boolean ringMergeGpu = true;
     boolean ringAe;
+    boolean ringPhoto, ringHalJpeg;
 
     boolean isEmpty() {
         return session.isEmpty() && preview.isEmpty() && still.isEmpty() && sessionType == null
@@ -290,6 +296,12 @@ final class Experiment {
                 return;
             case "ring.ae":
                 ringAe = parseBool(rhs);
+                return;
+            case "ring.photo":
+                ringPhoto = parseBool(rhs);
+                return;
+            case "ring.halJpeg":
+                ringHalJpeg = parseBool(rhs);
                 return;
             case "still.swapChroma":
                 swapChroma = parseBool(rhs);

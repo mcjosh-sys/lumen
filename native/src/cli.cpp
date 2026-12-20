@@ -10,6 +10,12 @@
 //   lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu] [--hal-noise]
 //                 [hot options] [--single i]
 //       merged DNG (or one frame, --single, -1 = newest) like the app's Merge mode
+//   lumen-cli photo <burst.lbf> <out.jpg> [--frames n] [--ref i] [--single i] [--cpu] [--hal-noise] [hot options]
+//                   [--ev s] [--key k] [--shadows c] [--highlight h] [--sat s] [--sharpen a] [--quality q]
+//                   [--no-rotate]
+//       Lumen's rendered photo (native/src/photo.h) of the merge (or one frame, --single), as Merge
+//       mode saves it; --key fixes the display level of the scene's key (0..255) instead of
+//       following the scene's brightness
 //   lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r] [--pool[-gpu]]
 //                        [--no-cpu] [--plain] [--hal-noise] [hot options]
 //       the GPU pipeline against the CPU merge: timings, reference, offsets, hot pixels found and
@@ -58,6 +64,7 @@
 #include "merge_cl.h"
 #include "merge_job.h"
 #include "noise.h"
+#include "photo.h"
 #include "pool.h"
 #include "preview.h"
 
@@ -73,6 +80,9 @@ static int usage() {
             "                 [--hal-noise] [--hot dir | --no-hot] [render options]\n"
             "       lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu]\n"
             "                 [--hal-noise] [--hot dir | --no-hot] [--single i]\n"
+            "       lumen-cli photo <burst.lbf> <out.jpg> [--frames n] [--ref i] [--single i] [--cpu] [--hal-noise]\n"
+            "                 [--hot dir | --no-hot] [--ev s] [--key k] [--shadows c] [--highlight h] [--sat s]\n"
+            "                 [--sharpen a] [--quality q] [--no-rotate]\n"
             "       lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r]"
             " [--pool | --pool-gpu] [--no-cpu] [--plain] [--hal-noise] [--hot dir | --no-hot]\n"
             "       lumen-cli hot <dir> <burst.lbf>...\n"
@@ -366,6 +376,76 @@ static int cmd_dng(int argc, char** argv) {
         return 1;
     }
     printf("%s: %s, metadata from frame %d\n", argv[3], o.software.c_str(), meta_frame);
+    return 0;
+}
+
+// lumen-cli photo: the merge (or one frame) rendered to a JPEG by Lumen's photo pipeline.
+static int cmd_photo(int argc, char** argv) {
+    if (argc < 4) return usage();
+    MergeParams mp;
+    HotOptions hot;
+    PhotoParams pp;
+    pp.rotate = true;
+    int frames_wanted = 0, single = 0, quality = 95;
+    bool want_single = false;
+    double key = 0;
+    for (int i = 4; i < argc; i++) {
+        const char* a = argv[i];
+        bool more = i + 1 < argc;
+        if (!strcmp(a, "--ref") && more) mp.ref = atoi(argv[++i]);
+        else if (!strcmp(a, "--frames") && more) frames_wanted = atoi(argv[++i]);
+        else if (!strcmp(a, "--single") && more) { single = atoi(argv[++i]); want_single = true; }
+        else if (!strcmp(a, "--cpu")) mp.gpu = false;
+        else if (!strcmp(a, "--hal-noise")) mp.hal_noise = true;
+        else if (!strcmp(a, "--ev") && more) pp.ev = atof(argv[++i]);
+        else if (!strcmp(a, "--key") && more) key = atof(argv[++i]);
+        else if (!strcmp(a, "--shadows") && more) pp.shadows = atof(argv[++i]);
+        else if (!strcmp(a, "--highlight") && more) pp.highlight = atof(argv[++i]);
+        else if (!strcmp(a, "--sat") && more) pp.saturation = atof(argv[++i]);
+        else if (!strcmp(a, "--sharpen") && more) pp.sharpen = atof(argv[++i]);
+        else if (!strcmp(a, "--quality") && more) quality = atoi(argv[++i]);
+        else if (!strcmp(a, "--no-rotate")) pp.rotate = false;
+        else if (!hot_option(argc, argv, &i, &hot)) return usage();
+    }
+    if (key > 0) pp.level_dark = pp.level_mid = pp.level_bright = key;
+    Burst b;
+    if (!load(argv[2], &b)) return 1;
+    std::vector<float> data;
+    int meta_frame;
+    if (want_single) {
+        meta_frame = single < 0 ? single + b.count : single;
+        if (meta_frame < 0 || meta_frame >= b.count) return usage();
+        data = frame_float(b, meta_frame);
+    } else {
+        int n = frames_wanted > 0 ? std::min(frames_wanted, b.count) : b.count;
+        MergeRun run;
+        if (!hot_setup(b, b.count - n, n, &hot, &mp) || !merge_burst(b, b.count - n, n, mp, &run)) return 1;
+        hot_report(b, b.count - n, n, mp, run.stats, &hot, false);
+        data = std::move(run.out);
+        meta_frame = run.ref;
+        pp.frames = n;
+        pp.noise_s = run.noise_s[0];
+        pp.noise_o = run.noise_o[0];
+    }
+    Rgb8 img;
+    PhotoInfo inf;
+    double t0 = now_ms();
+    if (!render_photo(b, b.frames[meta_frame], data.data(), pp, &img, &inf)) {
+        fprintf(stderr, "render failed\n");
+        return 1;
+    }
+    double t1 = now_ms();
+    std::string err;
+    if (!write_jpeg(argv[3], img, quality, pp.rotate ? 0 : b.orientation, &err)) {
+        fprintf(stderr, "%s: %s\n", argv[3], err.c_str());
+        return 1;
+    }
+    double t2 = now_ms();
+    printf("%s: %dx%d from frame %d; key %.4f, scene %.2e, SNR %.1f, display key %.3f, gain %+.2f EV, brightest base"
+           " %+.2f EV, compression %.2f, chroma radius %d, sharpen %.2f; %.0f ms (stats %.0f, grid %.0f, render %.0f),"
+           " JPEG %.0f ms\n",
+           argv[3], img.w, img.h, meta_frame, inf.key, inf.scene, inf.snr, inf.display_key, inf.gain_ev, inf.base_hi,
+           inf.compression, inf.chroma_radius, inf.sharpen, t1 - t0, inf.stats_ms, inf.grid_ms, inf.render_ms, t2 - t1);
     return 0;
 }
 
@@ -763,6 +843,7 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[1], "render")) return cmd_render(argc, argv);
     if (!strcmp(argv[1], "merge")) return cmd_merge(argc, argv);
     if (!strcmp(argv[1], "dng")) return cmd_dng(argc, argv);
+    if (!strcmp(argv[1], "photo")) return cmd_photo(argc, argv);
     if (!strcmp(argv[1], "mergecheck")) return cmd_mergecheck(argc, argv);
     if (!strcmp(argv[1], "hot")) return cmd_hot(argc, argv);
     if (!strcmp(argv[1], "noise")) return cmd_noise(argc, argv);

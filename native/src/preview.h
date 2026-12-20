@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "lbf.h"
+#include "photo.h"
 
 namespace lumen {
 
@@ -19,11 +20,6 @@ struct RenderOptions {
     bool apply_boost = true;        // multiply by postRawSensitivityBoost / 100, like the HAL preview
     bool rotate = true;             // turn upright by the manifest orientation
     bool shading = true;            // apply the frame's lens shading map (RAW is not corrected)
-};
-
-struct Rgb8 {
-    int w = 0, h = 0;
-    std::vector<uint8_t> px;        // w * h * 3
 };
 
 // bayer: width x height black-subtracted values in raw units (DN).

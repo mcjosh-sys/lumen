@@ -90,17 +90,23 @@ Java_com_mcjosh_lumen_NativeCore_poolWriteLbf(JNIEnv* env, jclass, jlong pool, j
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_mcjosh_lumen_NativeCore_mergeDng(JNIEnv* env, jclass, jlong pool, jint count, jbyteArray manifest,
                                           jstring path, jstring software, jint threads, jboolean gpu,
-                                          jstring hot_dir) {
+                                          jstring hot_dir, jstring jpeg_path, jdoubleArray photo) {
     if (!manifest || !path) return env->NewStringUTF("error: bad arguments");
+    if (photo && env->GetArrayLength(photo) < LUMEN_PHOTO_PARAMS) return env->NewStringUTF("error: bad photo parameters");
     const char* p = env->GetStringUTFChars(path, nullptr);
     const char* sw = software ? env->GetStringUTFChars(software, nullptr) : nullptr;
     const char* hd = hot_dir ? env->GetStringUTFChars(hot_dir, nullptr) : nullptr;
+    const char* jp = jpeg_path ? env->GetStringUTFChars(jpeg_path, nullptr) : nullptr;
+    double pv[LUMEN_PHOTO_PARAMS];
+    if (photo) env->GetDoubleArrayRegion(photo, 0, LUMEN_PHOTO_PARAMS, pv);
     jsize n = env->GetArrayLength(manifest);
     jbyte* m = env->GetByteArrayElements(manifest, nullptr);
     char* report = p && m ? lumen_merge_dng(reinterpret_cast<lumen_pool*>(pool), count, reinterpret_cast<const char*>(m),
-                                            static_cast<size_t>(n), p, sw, threads, gpu ? 0 : LUMEN_MERGE_CPU, hd)
+                                            static_cast<size_t>(n), p, sw, threads, gpu ? 0 : LUMEN_MERGE_CPU, hd, jp,
+                                            photo ? pv : nullptr)
                           : nullptr;
     if (m) env->ReleaseByteArrayElements(manifest, m, JNI_ABORT);
+    if (jp) env->ReleaseStringUTFChars(jpeg_path, jp);
     if (hd) env->ReleaseStringUTFChars(hot_dir, hd);
     if (sw) env->ReleaseStringUTFChars(software, sw);
     if (p) env->ReleaseStringUTFChars(path, p);
