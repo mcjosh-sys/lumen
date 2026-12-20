@@ -170,6 +170,12 @@ char* lumen_cl_probe(void) {
         appendf(r, " %s%s", has ? "+" : "-", e);
     }
     appendf(r, "\n");
+    appendf(r, "images: 2D up to %zu x %zu, from buffers with row pitch and base address multiples of %u "
+               "and %u pixels; sub-buffers at multiples of %u bytes\n",
+            device_val<size_t>(cl, dev, CL_DEVICE_IMAGE2D_MAX_WIDTH), device_val<size_t>(cl, dev, CL_DEVICE_IMAGE2D_MAX_HEIGHT),
+            device_val<cl_uint>(cl, dev, CL_DEVICE_IMAGE_PITCH_ALIGNMENT),
+            device_val<cl_uint>(cl, dev, CL_DEVICE_IMAGE_BASE_ADDRESS_ALIGNMENT),
+            device_val<cl_uint>(cl, dev, CL_DEVICE_MEM_BASE_ADDR_ALIGN) / 8);
     cl_int err = 0;
     cl_context ctx = cl_make_context(cl, plat, dev, true, &err);
     appendf(r, "low-priority context (cl_qcom_priority_hint): %s (%d)\n",

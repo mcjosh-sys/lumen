@@ -53,6 +53,8 @@ struct ClApi {
     decltype(&clReleaseKernel) ReleaseKernel;
     decltype(&clSetKernelArg) SetKernelArg;
     decltype(&clCreateBuffer) CreateBuffer;
+    decltype(&clCreateImage) CreateImage;
+    decltype(&clCreateSubBuffer) CreateSubBuffer;
     decltype(&clReleaseMemObject) ReleaseMemObject;
     decltype(&clEnqueueWriteBuffer) EnqueueWriteBuffer;
     decltype(&clEnqueueReadBuffer) EnqueueReadBuffer;

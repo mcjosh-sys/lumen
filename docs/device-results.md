@@ -998,3 +998,66 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
 
 - Next: the alignment kernels (~280 ms in the app) are again the largest GPU step, a little ahead
   of the merge. Then hot pixels (3.10).
+
+## 3.3: faster alignment kernels (2026-12-20, `lumen-cli mergecheck --no-cpu --plain`, harness `exp/merge-gpu.txt`)
+- Before this step the alignment kernels took 239 ms on `111647_033` at full clock, 375 ms with
+  the GPU capped at 540 MHz (charging, `max_pwrlevel` 5), and 262–320 ms in the app.
+- Kept:
+  - The candidate and search kernels read the grey levels as images (`read_imageui`, through
+    the texture cache) instead of loading them from buffers. The sampler clamps coordinates to
+    the frame as merge.cpp does, so the separate edge paths and the aligned vector loads with
+    their shifts are gone.
+  - Where a reference row is inside the frame, the level-0 search (L1) reads it as 4 RGBA texels
+    of 4 pixels each. Each work item now covers one search row instead of all 5.
+  - The search kernels have no `reqd_work_group_size` attribute.
+  - Each grey level keeps its frames in one buffer, now with rows at a pitch of a multiple of
+    256 pixels and frames at multiples of 512 bytes: about 1.6 MB more for 8 frames. Each frame
+    of each level is an image over a sub-buffer, made once with the workspace, so nothing is
+    copied. The candidate and search kernels run once per frame.
+  - The device allows images from buffers with a row pitch and base address that are multiples of
+    64 pixels, and sub-buffers at multiples of 128 bytes (`lumen-cli probe`).
+- The steps, timed at 540 MHz on a prototype that copied each level into one image with the
+  frames stacked (the copies took 15–20 ms, which the final layout avoids). Kernel times in ms,
+  best of runs 2–6:
+
+  | Change | Cand 0 | Search 0 | Cand 1 | Search 1 | Alignment kernels |
+  |---|---|---|---|---|---|
+  | before | 77 | 130 | 23 | 126 | 375 |
+  | no attribute on the searches | 78 | 105 | 22 | 119 | 344 |
+  | the searches read an image | 78 | 98 | 22 | 44 | 254–260 |
+  | the candidates too | 35 | 98 | 6.5 | 43 | 194 |
+  | RGBA reference rows and one search row per item at level 0 | 37 | 70 | 6.8 | 43.5 | 168 |
+
+- The final build against main, alternately at full clock (`max_pwrlevel` 0, GPU 58–61 °C). Kernel
+  times in ms, best of runs 2–6:
+
+  | Build | Unpack + pyramid | Cand 0 | Search 0 | Cand 1 | Search 1 | Levels 2–3 | Alignment kernels |
+  |---|---|---|---|---|---|---|---|
+  | main | 35–40 | 50.5 | 82 | 14.5 | 79 | 10.4 | 238–240 |
+  | now | 37–39 | 23.2 | 43.9 | 4.5 | 27.0 | 4.8 | 104.5 |
+
+- Tried and dropped, at 540 MHz:
+
+  | Change | Result |
+  |---|---|
+  | RGBA reference rows in the L2 search | level 1: 43 → 67 ms |
+  | RGBA reference rows in the candidate kernels | level 0: 36 → 84 ms |
+  | One search row per item at level 0 without the RGBA rows | 98 → 125 ms |
+  | Each level's frames stacked in one image, as in the prototype | images are limited to 16384 rows: 8 frames of 1500 fit, larger sensors or more frames don't; and it needs the copies |
+
+- The outputs were checked on all seven test bursts, also with 3 frames and a fixed reference,
+  with the pool import (`--pool`, `--pool-gpu`) and with the 64-bit L2 kernels (forced in a test
+  build):
+  - all tile offsets identical to the CPU;
+  - so the merged values are unchanged: at most 0.000427 DN from the CPU (0.000488 with 3
+    frames).
+- In the app, alternating the two APKs (two 30 s sessions each with four presses, kernels from
+  the cache, skin 47–53 °C):
+
+  | Build | Alignment kernels | Merge step | Merge job total | Drops in 30 s |
+  |---|---|---|---|---|
+  | main | 261–319 ms | 594–687 ms | 629–720 ms | 9, 9 |
+  | now | 109–121 ms | 464–486 ms | 507–583 ms | 11, 8 |
+
+- Next: the merge kernel (~280 ms in the app) is again the largest GPU step, but it was tuned in
+  the last round. Hot pixels (3.10) are next.
