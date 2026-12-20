@@ -938,3 +938,63 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
   - Dropped frames follow the earlier pattern: about 5 at start-up, then about 2 per press while
     the burst is copied.
 - Next: the merge kernel (~340 ms) is the largest step, then hot pixels (3.10).
+
+## 3.3: a faster merge kernel (2026-12-20, `lumen-cli mergecheck --no-cpu --plain`, harness `exp/merge-gpu.txt`)
+- `mergecheck --plain` times the merge kernel without statistics, as the app runs it. Before this
+  step it took 310 ms on `111647_033` (the statistics variant 354–358 ms), and 337–352 ms in the
+  app.
+- Kept, each on top of the previous, timed alternately with the GPU below 64 °C:
+
+  | Change | Merge kernel |
+  |---|---|
+  | before | 310 ms |
+  | no `reqd_work_group_size` attribute | 293 ms |
+  | `native_divide` for the Wiener weights | 272 ms |
+  | two planes per work-group of 64 (one wave), two groups per tile | 259 ms |
+  | the frame loop indexes around the reference instead of skipping it | 249 ms |
+
+  - The attribute changes the compiler's code, not the wave size: `qcom_reqd_sub_group_size("half")`
+    with it still runs 310 ms. In the final kernel it costs 272 against 249 ms.
+    `qcom_reqd_sub_group_size("full")` (waves of 128) spills: 913 ms.
+  - `native_divide` gives the same output as the division on all seven test bursts: at most
+    0.000427 DN from the CPU, the same as before.
+  - Without its frame loop the kernel now takes 46 ms (91 ms in the last round's measurement, with
+    four planes per group).
+- The outputs, checked on all seven test bursts, also with 3 frames and a fixed reference, and
+  with the pool import:
+  - all tile offsets identical to the CPU;
+  - at most 0.000427 DN from the CPU, the same as before;
+  - per-frame Wiener weights equal to four decimals.
+- The statistics variant takes ~306 ms.
+- The 249 ms breaks down roughly as follows (each part measured by stubbing it out):
+  - outside the frame loop: 46 ms;
+  - transposes through local memory: 68 ms;
+  - Wiener weights: 30 ms;
+  - output stores: 27 ms;
+  - the rest is loads, the FFTs and latency.
+- Tried and dropped:
+
+  | Change | Result |
+  |---|---|
+  | The two halves of a row each load 8 values and swap them with `qcom_sub_group_shuffle_xor` | 310 → 356 ms: lanes 2k and 2k + 1 already read the same addresses in one wave |
+  | Odd-half twiddles made per frame from a value the compiler can't hoist | +7 ms |
+  | `-cl-mad-enable`, `-cl-fast-relaxed-math` | no change |
+  | One plane per work-group (32 items) | 390 ms, half of each wave idle |
+  | Double-buffered transposes, one barrier per frame fewer | −1 to −2 ms for twice the local memory |
+  | Reference spectrum in local memory instead of registers | 259 → 272 ms |
+  | Loads for frame z + 1 issued before frame z's transforms | 270 ms against 242 ms for the same loads |
+  | A planar frame layout, measured with wrong data and half the load bytes | ceiling 5–6 ms on the final kernel |
+  | Output staged in local memory, one 8-wide read-modify-write per item | −1 ms |
+  | The first parity pass writes instead of adding (it covers every value once) | +2 to +7 ms |
+  | `#pragma unroll 1` on the frame loop | +14 to +28 ms |
+
+- In the app, alternating the two APKs (two 30 s sessions each with four presses, kernels from
+  the cache, skin 47–52 °C):
+
+  | Build | Merge kernels | Merge step | Merge job total | Drops in 30 s |
+  |---|---|---|---|---|
+  | before | 337–352 ms | 355–396 ms | 736–922 ms | 11, 8 |
+  | now | 270–284 ms | 290–312 ms | 678–753 ms | 12, 8 |
+
+- Next: the alignment kernels (~280 ms in the app) are again the largest GPU step, a little ahead
+  of the merge. Then hot pixels (3.10).

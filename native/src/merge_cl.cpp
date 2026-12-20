@@ -73,10 +73,15 @@ void fft8_source(std::string& s, const char* name, bool inverse) {
     s += "} while (0)\n";
 }
 
-// The merge kernel. Tuned on the Adreno 660 (8 frames of 12MP): 16-point transforms in registers
-// with one work item per row or column took ~1 s because the compiler's register limit left too
-// few waves to hide memory latency; splitting each 16-point DFT into two 8-point halves (even and
-// odd bins, one work item each) halves the live state and runs in ~0.31 s.
+// The merge kernel. Tuned on the Adreno 660 (8 frames of 12MP, plain kernel in lumen-cli):
+// - 16-point transforms in registers with one work item per row or column took ~1 s because the
+//   compiler's register limit left too few waves to hide memory latency. Splitting each 16-point
+//   DFT into two 8-point halves (even and odd bins, one work item each) halves the live state.
+// - No reqd_work_group_size attribute: the compiler's code with it ran 310 ms, without 293 ms (the
+//   wave size is the same either way); in the final kernel 272 against 249 ms.
+// - native_divide for the Wiener weights: 293 -> 272 ms, with the same output to 1e-6 DN.
+// - Two planes per work-group of 64 (one wave) instead of four per 128: 272 -> 259 ms.
+// - The frame loop indexes around the reference rather than skipping it: 259 -> 249 ms.
 std::string kernel_source() {
     std::string s = "constant float kWin[16] = {";
     for (int k = 0; k < 16; k++) appendf(s, "%.9ef%s", window(k), k < 15 ? ", " : "};\n");
@@ -101,9 +106,11 @@ std::string kernel_source() {
 inline float2 cmul(float2 a, float2 b) { return (float2)(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
 inline float2 cmulc(float2 a, float2 b) { return (float2)(a.x * b.x + a.y * b.y, a.y * b.x - a.x * b.y); }
 
-// One work-group of 128 merges tile (ti, tj) of all four Bayer planes. Item lid works on plane
-// lid / 32 and on row (lid / 2) % 16 in the row passes, column (lid / 2) % 16 in the column passes.
-// Each 16-point DFT is split into its even (h = 0) and odd (h = 1) bins, one item each:
+// One work-group of 64 merges one row parity py of tile (ti, tj): the planes (px, py) for px = 0
+// and 1, which read the same rows. The two groups of a tile (py = 0, 1) are neighbours in the
+// grid. Item lid works on plane px = lid / 32 and on row (lid / 2) % 16 in the row passes, column
+// (lid / 2) % 16 in the column passes. Each 16-point DFT is split into its even (h = 0) and odd
+// (h = 1) bins, one item each:
 //   X[2m + h] = FFT8_n((x[n] + (-1)^h x[n + 8]) * w^(h n))[m],  w = e^{-2 pi i / 16}
 // and the inverse the same way with conjugate twiddles. buf transposes between row and column
 // passes. v##m is the half row or column being transformed, f##m the reference's spectrum and a##m
@@ -114,18 +121,17 @@ inline float2 cmulc(float2 a, float2 b) { return (float2)(a.x * b.x + a.y * b.y,
 //   npar    per plane: noise variance = npar[p] * mean + npar[4 + p], already scaled by c and the
 //           window energy as in merge.cpp
 //   offs    per frame ny x nx tile offsets in plane pixels
-//   rej     with LUMEN_STATS: per frame, tile and sub-group (4 slots) the sum of the Wiener weights
-//           / 256, and after them the number of sub-groups per work-group
-__kernel __attribute__((reqd_work_group_size(128, 1, 1)))
-void merge_tiles(__global const ushort* frames, int width, int height, int count, int ref,
-                 __global const float* fpar, __constant float* npar, __global const short2* offs,
-                 int nx, int ny, int pi, int pj, __global float* out, __global float* rej) {
-    __local float2 buf[4][16][17];
-    __local float red[128];
-    const int lid = get_local_id(0), plane = lid >> 5, r = (lid >> 1) & 15, h = lid & 1;
+//   rej     with LUMEN_STATS: per frame and tile, 4 slots for the sub-groups of both groups, each
+//           the sum of its Wiener weights / 256; after them the number of slots used
+__kernel void merge_tiles(__global const ushort* frames, int width, int height, int count, int ref,
+                          __global const float* fpar, __constant float* npar, __global const short2* offs,
+                          int nx, int ny, int pi, int pj, __global float* out, __global float* rej) {
+    __local float2 buf[2][16][17];
+    __local float red[64];
+    const int lid = get_local_id(0), px = lid >> 5, r = (lid >> 1) & 15, h = lid & 1;
+    const int py = get_group_id(0) & 1, plane = 2 * py + px;
     const float sgn = h ? -1.f : 1.f;
-    const int px = plane & 1, py = plane >> 1;
-    const int ti = 2 * (int)get_group_id(0) + pi, tj = 2 * (int)get_group_id(1) + pj;
+    const int ti = 2 * ((int)get_group_id(0) >> 1) + pi, tj = 2 * (int)get_group_id(1) + pj;
     const int pw = width >> 1, ph = height >> 1;
     const int x0 = ti * 8 - 8, y0 = tj * 8 - 8;
     const size_t npx = (size_t)width * height;
@@ -133,8 +139,8 @@ void merge_tiles(__global const ushort* frames, int width, int height, int count
     TWIDDLES
 #define DECL(k) float2 v##k, f##k, a##k;
     R8(DECL)
-#define ROW_TO_BUF(m) buf[plane][r][2 * m + h] = v##m;
-#define COL_COMB(n) v##n = cmul(buf[plane][n][r] + sgn * buf[plane][n + 8][r], tw##n);
+#define ROW_TO_BUF(m) buf[px][r][2 * m + h] = v##m;
+#define COL_COMB(n) v##n = cmul(buf[px][n][r] + sgn * buf[px][n + 8][r], tw##n);
 
     // The reference, rows then columns. Both halves of a row load all 16 values; the even half
     // also sums them for the tile mean that sets the noise level.
@@ -163,7 +169,7 @@ void merge_tiles(__global const ushort* frames, int width, int height, int count
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     float mean = 0;
-    for (int k = 0; k < 32; k++) mean += red[32 * plane + k];
+    for (int k = 0; k < 32; k++) mean += red[32 * px + k];
     mean = max(0.f, mean / 256);
     const float noise = npar[plane] * mean + npar[4 + plane];
     R8(COL_COMB)
@@ -172,8 +178,9 @@ void merge_tiles(__global const ushort* frames, int width, int height, int count
     R8(KEEP)
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    for (int z = 0; z < count; z++) {
-        if (z == ref) continue;
+    // Every frame but the reference.
+    for (int i = 0; i < count - 1; i++) {
+        const int z = i + (i >= ref);
         const short2 o = offs[((size_t)z * ny + tj) * nx + ti];
         const float blk = fpar[8 * z + plane], sc = fpar[8 * z + 4];
         const int yy = clamp(y0 + r + o.y, 0, ph - 1);
@@ -198,14 +205,15 @@ void merge_tiles(__global const ushort* frames, int width, int height, int count
         FFT8(v);
         float asum = 0;
 #define WIENER(k) { float2 d_ = f##k - v##k; float d2_ = d_.x * d_.x + d_.y * d_.y; \
-                    float A_ = d2_ / (d2_ + noise + 1e-12f); a##k += v##k + A_ * d_; asum += A_; }
+                    float A_ = native_divide(d2_, d2_ + noise + 1e-12f); a##k += v##k + A_ * d_; asum += A_; }
         R8(WIENER)
 #ifdef LUMEN_STATS
         {
             const float t_ = sub_group_reduce_add(asum);
-            if (get_sub_group_local_id() == 0 && get_sub_group_id() < 4)
-                rej[(((size_t)z * ny + tj) * nx + ti) * 4 + get_sub_group_id()] = t_ / 256;
-            if (lid == 0 && ti == 0 && tj == 0) rej[(size_t)count * ny * nx * 4] = (float)get_num_sub_groups();
+            const int slot_ = py * get_num_sub_groups() + get_sub_group_id();
+            if (get_sub_group_local_id() == 0 && slot_ < 4)
+                rej[(((size_t)z * ny + tj) * nx + ti) * 4 + slot_] = t_ / 256;
+            if (lid == 0 && ti == 0 && tj == 0 && py == 0) rej[(size_t)count * ny * nx * 4] = 2.f * get_num_sub_groups();
         }
 #endif
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -213,17 +221,17 @@ void merge_tiles(__global const ushort* frames, int width, int height, int count
 
     // Inverse: columns, then rows, each as two 8-point halves. The window already sums to 1 over
     // the overlapping tiles.
-#define ACC_TO_BUF(m) buf[plane][2 * m + h][r] = a##m;
+#define ACC_TO_BUF(m) buf[px][2 * m + h][r] = a##m;
     R8(ACC_TO_BUF)
     barrier(CLK_LOCAL_MEM_FENCE);
-#define ICOL_COMB(n) v##n = cmulc(buf[plane][n][r] + sgn * buf[plane][n + 8][r], tw##n);
+#define ICOL_COMB(n) v##n = cmulc(buf[px][n][r] + sgn * buf[px][n + 8][r], tw##n);
     R8(ICOL_COMB)
     IFFT8(v);
     barrier(CLK_LOCAL_MEM_FENCE);
-#define ICOL_TO_BUF(m) buf[plane][2 * m + h][r] = v##m;
+#define ICOL_TO_BUF(m) buf[px][2 * m + h][r] = v##m;
     R8(ICOL_TO_BUF)
     barrier(CLK_LOCAL_MEM_FENCE);
-#define IROW_COMB(n) v##n = cmulc(buf[plane][r][n] + sgn * buf[plane][r][n + 8], tw##n);
+#define IROW_COMB(n) v##n = cmulc(buf[px][r][n] + sgn * buf[px][r][n + 8], tw##n);
     R8(IROW_COMB)
     IFFT8(v);
     const int yy = y0 + r;
@@ -565,7 +573,7 @@ std::string search_source(int r, bool l1, int qb, bool narrow) {
     return s;
 }
 
-constexpr int kGroup = 128;   // work-group size of merge_tiles
+constexpr int kGroup = 64;    // work-group size of merge_tiles, two per tile
 constexpr int kStatSlots = 4; // sub-group slots per tile and frame in rej
 
 // A program, built once on first use, and its kernels.
@@ -1053,7 +1061,7 @@ bool merge_on_gpu_locked(Gpu* g, Scope& sc, cl_kernel k, cl_mem dframes, cl_mem 
         for (int pi = 0; pi < 2; pi++) {
             cl->SetKernelArg(k, parity_arg, sizeof pi, &pi);
             cl->SetKernelArg(k, parity_arg + 1, sizeof pj, &pj);
-            size_t gsz[2] = {static_cast<size_t>((nx - pi + 1) / 2) * kGroup, static_cast<size_t>((ny - pj + 1) / 2)};
+            size_t gsz[2] = {static_cast<size_t>((nx - pi + 1) / 2) * 2 * kGroup, static_cast<size_t>((ny - pj + 1) / 2)};
             size_t lsz[2] = {kGroup, 1};
             cl_event ev = nullptr;
             e = cl->EnqueueNDRangeKernel(g->q, k, 2, nullptr, gsz, lsz, 0, nullptr, &ev);
