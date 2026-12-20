@@ -19,14 +19,18 @@ struct MergeInput {
 
 struct MergeParams {
     int ref = -1;                    // reference frame; -1: the sharpest of the newest 3
-    float temporal = 8;              // c in A = |D|^2 / (|D|^2 + c * E|D_noise|^2)
+    float temporal = 8;              // c in A = |D|^2 / (|D|^2 + c * E|D_noise|^2): 8 as in Hasinoff et
+                                     // al. 2016, with the calibrated noise model (noise.h)
     int threads = 0;                 // 0: all cores
     bool gpu = true;                 // merge on the GPU (OpenCL) when it is available, else the CPU
     bool stats = false;              // also fill MergeStats::offsets, and on the GPU measure
                                      // MergeStats::rejected (~15% slower; the CPU always does)
     // The reference's noise model (Android's normalised S, O per 2x2 position) and white level.
+    // merge_job.cpp sets them from Lumen's calibration (noise.h) where it has one, else, or with
+    // hal_noise, from the newest frame's android.sensor.noiseProfile.
     float noise_s[4] = {}, noise_o[4] = {};
     float white = 1023;
+    bool hal_noise = false;
     // Hot pixels (hot.h), replaced in every frame before the alignment by merge_frames and
     // merge_packed_gpu (not merge_bayer): hot_list[0..hot_count) (indices y * width + x) and, with
     // hot_find, those hot_find() finds at hot_threshold, which MergeStats::hot_found lists.

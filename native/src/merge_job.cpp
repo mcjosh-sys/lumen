@@ -12,6 +12,7 @@
 #include "hot.h"
 #include "lumen_core.h"
 #include "merge_cl.h"
+#include "noise.h"
 #include "pool.h"
 
 namespace lumen {
@@ -38,8 +39,13 @@ std::vector<MergeInput> merge_inputs(const Burst& b, int first, int n, MergePara
         in[k].scale = e > 0 && newest_exp > 0 ? static_cast<float>(newest_exp / e) : 1.f;
         run->scale[k] = in[k].scale;
     }
-    memcpy(mp->noise_s, newest.noise_s, sizeof mp->noise_s);
-    memcpy(mp->noise_o, newest.noise_o, sizeof mp->noise_o);
+    run->noise_calibrated = !mp->hal_noise && noise_calibrated(b, newest, mp->noise_s, mp->noise_o);
+    if (!run->noise_calibrated) {
+        memcpy(mp->noise_s, newest.noise_s, sizeof mp->noise_s);
+        memcpy(mp->noise_o, newest.noise_o, sizeof mp->noise_o);
+    }
+    memcpy(run->noise_s, mp->noise_s, sizeof run->noise_s);
+    memcpy(run->noise_o, mp->noise_o, sizeof run->noise_o);
     mp->white = newest.white;
     if (mp->ref >= 0) mp->ref -= first;
     run->out.assign(static_cast<size_t>(b.width) * b.height, 0.f);
@@ -221,6 +227,8 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
     DngOptions o;
     o.frames_merged = count;
     o.software = software ? software : "Lumen";
+    o.noise_s = run.noise_s[0];
+    o.noise_o = run.noise_o[0];
     if (!write_dng(path, b, b.frames[run.ref], run.out.data(), o, &err)) return dup("error: DNG: " + err);
     double t3 = now_ms();
     const MergeStats& st = run.stats;
@@ -241,6 +249,7 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
         hot_report += buf;
     }
     if (!hot_error.empty()) hot_report += " (list: " + hot_error + ")";
+    hot_report += run.noise_calibrated ? "; noise model calibrated" : "; noise model from the HAL";
     if (st.gpu_align) {
         snprintf(buf, sizeof buf,
                  "ok: %d frames, reference %d; %s %.0f ms, merge %.0f ms all on the GPU (%s %.0f, unpack %.0f, "
