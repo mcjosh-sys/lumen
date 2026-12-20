@@ -268,7 +268,8 @@ bool write_dng(const char* path, const Burst& b, const FrameMeta& m, const float
     // NoiseProfile in normalised units, which the scaling leaves unchanged; merging divides the
     // variance by up to the number of frames.
     double n = std::max(1, o.frames_merged);
-    ifd.doubles(51041, {m.noise_s[0] / n, m.noise_o[0] / n});
+    const double ns = o.noise_s >= 0 ? o.noise_s : m.noise_s[0], no = o.noise_o >= 0 ? o.noise_o : m.noise_o[0];
+    ifd.doubles(51041, {ns / n, no / n});
 
     uint32_t strip_at = 0;
     std::vector<uint8_t> head = {'I', 'I', 42, 0, 8, 0, 0, 0};

@@ -20,6 +20,10 @@ struct MergeRun {
     int ref = 0;              // the reference frame's index in the burst
     std::vector<float> scale; // per merged frame
     double unpack_ms = 0;     // merge_packed: unpacking on the CPU (when the GPU pipeline didn't run)
+    // The noise model the merge used (normalised, per 2x2 position): Lumen's calibration, or the
+    // HAL's noise profile.
+    bool noise_calibrated = false;
+    float noise_s[4] = {}, noise_o[4] = {};
 };
 
 // Merges raw[k] = burst frame (first + k), unpacked. The newest frame sets the exposure scale and

@@ -10,6 +10,9 @@ namespace lumen {
 struct DngOptions {
     int frames_merged = 1;          // for NoiseProfile and the Software tag
     std::string software = "Lumen";
+    // One frame's noise model (Android's normalised S and O) for NoiseProfile; negative: frame m's
+    // android.sensor.noiseProfile.
+    double noise_s = -1, noise_o = -1;
 };
 
 // Writes bayer (width x height black-subtracted values in raw units) as a 16-bit uncompressed CFA

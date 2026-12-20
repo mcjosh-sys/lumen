@@ -4,14 +4,14 @@
 //   lumen-cli pool [count bytes [dir]]          (default 8 15000000 $TMPDIR: 8 RAW10 frames)
 //   lumen-cli info <burst.lbf>                  burst summary (docs/lbf.md)
 //   lumen-cli render <burst.lbf> <frame> <out.png> [render options]
-//   lumen-cli merge <burst.lbf> <out-prefix> [--ref i] [--frames n] [--c x] [--threads t] [--cpu] [hot options]
-//                   [render options]
+//   lumen-cli merge <burst.lbf> <out-prefix> [--ref i] [--frames n] [--c x] [--threads t] [--cpu] [--hal-noise]
+//                   [hot options] [render options]
 //       align and merge (roadmap 4.1); writes <out-prefix>-merged.png and <out-prefix>-ref.png
-//   lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu] [hot options]
-//                 [--single i]
+//   lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu] [--hal-noise]
+//                 [hot options] [--single i]
 //       merged DNG (or one frame, --single, -1 = newest) like the app's Merge mode
 //   lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r] [--pool[-gpu]]
-//                        [--no-cpu] [--plain] [hot options]
+//                        [--no-cpu] [--plain] [--hal-noise] [hot options]
 //       the GPU pipeline against the CPU merge: timings, reference, offsets, hot pixels found and
 //       output difference; --pool: the GPU reads the frames from AHardwareBuffers like the app's
 //       pool (CPU-only usage; --pool-gpu with GPU usage), imported without a copy; --no-cpu: only
@@ -19,7 +19,13 @@
 //       (nothing to compare)
 //   lumen-cli hot <dir> <burst.lbf>...
 //       learns hot pixels from bursts into the camera's list in dir, as the app's merges do
+//   lumen-cli noise [--temporal] [--max f] [--bins] <burst.lbf>...
+//       measures the sensor noise (native/src/noise.h): per 2x2 position var = a * level + b in raw
+//       units up to f of the range (default 0.6), from single frames or, --temporal, over time (a
+//       still burst), against the HAL's noise profile and Lumen's calibration
 // The merge runs entirely on the GPU (OpenCL) when it is available; --cpu forces the CPU version.
+// --hal-noise: the merge and the DNG's NoiseProfile use the HAL's noise profile even where Lumen
+//   has a noise calibration (native/src/noise.h).
 // Hot options (native/src/hot.h): the merge replaces the hot pixels the burst shows if the camera
 //   moved; --hot <dir> also those of the camera's list in dir, which merge and dng then update (the
 //   app keeps it in files/calibration); --no-hot replaces none.
@@ -45,6 +51,7 @@
 #include "merge.h"
 #include "merge_cl.h"
 #include "merge_job.h"
+#include "noise.h"
 #include "pool.h"
 #include "preview.h"
 
@@ -57,12 +64,13 @@ static int usage() {
             "       lumen-cli render <burst.lbf> <frame> <out.png> [--full] [--crop x,y,w,h] [--ev s]\n"
             "                 [--no-boost] [--no-rotate] [--no-shading]\n"
             "       lumen-cli merge <burst.lbf> <out-prefix> [--ref i] [--frames n] [--c x] [--threads t] [--cpu]\n"
-            "                 [--hot dir | --no-hot] [render options]\n"
+            "                 [--hal-noise] [--hot dir | --no-hot] [render options]\n"
             "       lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu]\n"
-            "                 [--hot dir | --no-hot] [--single i]\n"
+            "                 [--hal-noise] [--hot dir | --no-hot] [--single i]\n"
             "       lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r]"
-            " [--pool | --pool-gpu] [--no-cpu] [--plain] [--hot dir | --no-hot]\n"
-            "       lumen-cli hot <dir> <burst.lbf>...\n");
+            " [--pool | --pool-gpu] [--no-cpu] [--plain] [--hal-noise] [--hot dir | --no-hot]\n"
+            "       lumen-cli hot <dir> <burst.lbf>...\n"
+            "       lumen-cli noise [--temporal] [--max f] [--bins] <burst.lbf>...\n");
     return 2;
 }
 
@@ -290,9 +298,10 @@ static bool merge_burst(const Burst& b, int first, int n, const MergeParams& mp,
         return false;
     }
     const MergeStats& st = run->stats;
-    printf("merged %d frames (%d..%d), reference %d, c %.1f: unpack %.0f ms, grey %.0f ms, align %.0f ms, merge %.0f ms"
-           " on the %s\n",
-           n, first, first + n - 1, run->ref, mp.temporal, run->unpack_ms, st.gray_ms, st.align_ms, st.merge_ms,
+    printf("merged %d frames (%d..%d), reference %d, c %.1f, %s noise model: unpack %.0f ms, grey %.0f ms, align %.0f ms,"
+           " merge %.0f ms on the %s\n",
+           n, first, first + n - 1, run->ref, mp.temporal, run->noise_calibrated ? "calibrated" : "the HAL's",
+           run->unpack_ms, st.gray_ms, st.align_ms, st.merge_ms,
            st.gpu_align ? "GPU (all of it)" : st.gpu ? "GPU (merge only)" : "CPU");
     print_gpu(st);
     for (int k = 0; k < n; k++) {
@@ -317,6 +326,7 @@ static int cmd_dng(int argc, char** argv) {
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) mp.threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--single") && i + 1 < argc) { single = atoi(argv[++i]); want_single = true; }
         else if (!strcmp(argv[i], "--cpu")) mp.gpu = false;
+        else if (!strcmp(argv[i], "--hal-noise")) mp.hal_noise = true;
         else if (!hot_option(argc, argv, &i, &hot)) return usage();
     }
     Burst b;
@@ -329,6 +339,8 @@ static int cmd_dng(int argc, char** argv) {
         if (meta_frame < 0 || meta_frame >= b.count) return usage();
         data = frame_float(b, meta_frame);
         o.software = "Lumen (single frame)";
+        float s[4], no[4];
+        if (!mp.hal_noise && noise_calibrated(b, b.frames[meta_frame], s, no)) o.noise_s = s[0], o.noise_o = no[0];
     } else {
         int n = frames_wanted > 0 ? std::min(frames_wanted, b.count) : b.count;
         MergeRun run;
@@ -337,6 +349,8 @@ static int cmd_dng(int argc, char** argv) {
         data = std::move(run.out);
         meta_frame = run.ref;
         o.frames_merged = n;
+        o.noise_s = run.noise_s[0];
+        o.noise_o = run.noise_o[0];
         o.software = "Lumen merge (" + std::to_string(n) + " frames)";
     }
     std::string err;
@@ -361,6 +375,7 @@ static int cmd_merge(int argc, char** argv) {
         else if (!strcmp(argv[i], "--c") && i + 1 < argc) mp.temporal = static_cast<float>(atof(argv[++i]));
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) mp.threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cpu")) mp.gpu = false;
+        else if (!strcmp(argv[i], "--hal-noise")) mp.hal_noise = true;
         else if (!hot_option(argc, argv, &i, &hot)) rest.push_back(argv[i]);
     }
     RenderOptions o;
@@ -407,6 +422,7 @@ static int cmd_mergecheck(int argc, char** argv) {
         else if (!strcmp(argv[i], "--ref") && i + 1 < argc) mp.ref = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames_wanted = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--c") && i + 1 < argc) mp.temporal = static_cast<float>(atof(argv[++i]));
+        else if (!strcmp(argv[i], "--hal-noise")) mp.hal_noise = true;
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) mp.threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--runs") && i + 1 < argc) runs = std::max(1, atoi(argv[++i]));
         else if (!hot_option(argc, argv, &i, &hot)) return usage();
@@ -578,6 +594,75 @@ static int cmd_hot(int argc, char** argv) {
     return 0;
 }
 
+static int cmd_noise(int argc, char** argv) {
+    bool temporal = false, show_bins = false;
+    double max_frac = 0.6;
+    std::vector<const char*> files;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--temporal")) temporal = true;
+        else if (!strcmp(argv[i], "--bins")) show_bins = true;
+        else if (!strcmp(argv[i], "--max") && i + 1 < argc) max_frac = atof(argv[++i]);
+        else if (argv[i][0] == '-') return usage();
+        else files.push_back(argv[i]);
+    }
+    if (files.empty()) return usage();
+    for (const char* path : files) {
+        Burst b;
+        if (!load(path, &b)) return 1;
+        // The newest frame with a capture result: bursts of long exposures can lack the oldest.
+        int mi = -1;
+        for (int z = b.count - 1; z >= 0 && mi < 0; z--) {
+            if (b.frames[z].iso > 0) mi = z;
+        }
+        if (mi < 0) {
+            fprintf(stderr, "%s: no frame has a capture result\n", path);
+            return 1;
+        }
+        const FrameMeta& m = b.frames[mi];
+        NoiseBins nb(m.white - m.black[0]);
+        const size_t npx = static_cast<size_t>(b.width) * b.height;
+        const double t0 = now_ms();
+        if (temporal) {
+            std::vector<std::vector<uint16_t>> raw(b.count, std::vector<uint16_t>(npx));
+            std::vector<const uint16_t*> fp(b.count);
+            for (int k = 0; k < b.count; k++) {
+                unpack_frame(b, k, raw[k].data());
+                fp[k] = raw[k].data();
+            }
+            noise_add_temporal(fp.data(), b.count, b.width, b.height, m.black, &nb);
+        } else {
+            std::vector<uint16_t> raw(npx);
+            for (int k = 0; k < b.count; k++) {
+                unpack_frame(b, k, raw.data());
+                noise_add_frame(raw.data(), b.width, b.height, m.black, &nb);
+            }
+        }
+        float cs[4], co[4];
+        const bool cal = noise_calibrated(b, m, cs, co);
+        const char* base = strrchr(path, '/');
+        printf("%s: %d frames, ISO %d, %.1f ms, %s in %.0f ms (HAL and calibration as multiples of it)\n",
+               base ? base + 1 : path, b.count, m.iso, m.exposure_ns / 1e6,
+               temporal ? "variance over time" : "single-frame estimate", now_ms() - t0);
+        for (int p = 0; p < 4; p++) {
+            const double r = std::max(1.f, m.white - m.black[p]);
+            const NoiseLine l = noise_fit(nb, p, max_frac * r);
+            printf("  (%d,%d) %c: var = %.4f * level + %.3f (S %.3g O %.3g; %d bins, rms %.1f%%, worst %+.1f%%) | HAL x%.2f, x%.2f",
+                   p & 1, p >> 1, "RGB"[b.colour(p & 1, p >> 1)], l.a, l.b, l.a / r, l.b / (r * r), l.bins,
+                   100 * l.rms, 100 * l.worst, m.noise_s[p] * r / l.a, m.noise_o[p] * r * r / l.b);
+            if (cal) printf(" | calibration x%.2f, x%.2f", cs[p] * r / l.a, co[p] * r * r / l.b);
+            printf("\n");
+            if (!show_bins) continue;
+            for (int i = 0; i < nb.bins(); i++) {
+                if (nb.n[p][i] < 2000) continue;
+                const double x = nb.level[p][i] / nb.n[p][i], y = nb.var[p][i] / nb.n[p][i];
+                printf("      level %7.1f  n %9.0f  var %8.2f  line %8.2f\n", x, nb.n[p][i], y, l.a * x + l.b);
+            }
+        }
+        fflush(stdout);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     merge_gpu_cache(getenv("LUMEN_CL_CACHE"));
@@ -587,6 +672,7 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[1], "dng")) return cmd_dng(argc, argv);
     if (!strcmp(argv[1], "mergecheck")) return cmd_mergecheck(argc, argv);
     if (!strcmp(argv[1], "hot")) return cmd_hot(argc, argv);
+    if (!strcmp(argv[1], "noise")) return cmd_noise(argc, argv);
     char* out = nullptr;
     if (!strcmp(argv[1], "probe")) {
         out = lumen_cl_probe();
