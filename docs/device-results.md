@@ -1270,3 +1270,118 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
   - cameras 2 and 3;
   - per-position slopes at low ISO;
   - the noise of the 108MP mode.
+
+## 3.4: Lumen's AE for the RAW ring (2026-12-20, `lumen-cli ae`, harness `exp/merge-gpu.txt`, `mshot.sh`)
+- Until now the HAL's AE exposed Merge mode's ring, for its own preview and JPEG. With a wall lamp in
+  view it ran 10 ms at ISO 816 with no boost, and 0.49% of the RAW clipped. Decision 2 says Lumen
+  meters the RAW itself, protects highlights and stops analog ISO at 2000.
+- The post-RAW boost works with the HAL's AE off. With `CONTROL_POST_RAW_SENSITIVITY_BOOST` set by the
+  app at ISO 1000 and 20 ms, boost 100 against 400 gave a JPEG centre mean of 2.6 against 18.1 and a
+  DNG BaselineExposure of 0 against 2 EV, and the preview brightened too. The RAW stays as exposed,
+  and the boost brightens what the user sees.
+- The meter (`native/src/ae.h`) uses 4x2-pixel blocks every 16 pixels, 46,750 for 12MP, read straight
+  from packed RAW10:
+  - the key is the centre-weighted log-mean of green (Gaussian, σ 0.2 of the frame; 0.06 around a
+    tapped point), floored at half a DN;
+  - p99 and p99.9 of each block's brightest channel, and the fraction of blocks at 97% of white or
+    above.
+  - It takes 0.7–0.9 ms on a big core and 2.5–6 ms on a little core in `lumen-cli`. A log table
+    replaced `log()`, which alone made it 9.4 ms on a little core.
+- The target is fitted to the HAL. Each frame gives the scene brightness as key per ISO·second,
+  however it was exposed. Over the HAL's own bursts:
+  - For scenes of 2.5e-4 and up, the HAL's output key (key × boost) is 0.042–0.081, geometric mean
+    0.062 over 9 bursts. It falls in darker scenes: 0.044 at 1.0e-4.
+  - The centre-weighted log-mean tracks the HAL as well as a centre-weighted linear or gamma mean
+    (0.31–0.32 EV sd), and better than unweighted means (0.46–0.64) or the median (0.74).
+  - So the target is key 0.062, falling 0.5 EV per EV of scene below 2.5e-4 (floor 0.02), plus
+    exposure compensation.
+- Highlights: the RAW exposure is the output exposure, unless that would put p99.9 of the brightest
+  channel above 0.85 of white. A frame whose p99.9 reaches 0.97 halves it at once. The RAW is never
+  more than 8x under the output, and the boost stops at 8x.
+- Program: the exposure time rises to 10 ms at ISO 50, then ISO rises to 800, then time to 30 ms in
+  whole flicker half-periods (the HAL's `sceneFlicker` said 50 Hz here), then ISO to 2000. The boost
+  supplies the rest.
+  - The HAL's program is shorter: 10 ms up to ISO 1309, then 20 ms and 30 ms only at ISO 2000.
+  - The knee at ISO 800 is a guess between blur and noise. The merge cuts the noise about 7x in
+    variance (3.10 noise), but this phone has no OIS.
+- Smoothing: each update closes 0.3 of the error in EV. A change starts when the target moves 0.2 EV
+  and stops within 0.04 EV. A clipping frame cuts the RAW exposure at once.
+  - Simulated with a 3-frame pipeline delay and 3% key noise: no changes at rest.
+  - A clipping window halves the RAW exposure once per delay down to the 8x limit, then climbs back
+    to p99.9 0.83.
+  - Dark-to-bright and back settle in about 12 updates.
+- Against the HAL on recorded bursts (`lumen-cli ae`, one decision per frame without smoothing), on
+  the 15 HAL-exposed bursts:
+  - the output exposure is −0.4 to +0.6 EV from the HAL's;
+  - the RAW exposure is the same, except where highlights clip, where it is 1 EV lower per halving,
+    and in `111545_059`, where the HAL ran 20 ms at ISO 2008 ×2.13 and Lumen's program gives 30 ms
+    (+0.6 EV). The meter takes 0.6–0.8 ms per frame on these runs.
+
+  | burst | HAL | Lumen | p99.9 | out / RAW EV |
+  |---|---|---|---|---|
+  | `082618_500` dark corner | 30 ms ISO 2003 ×6.99 | 30 ms ISO 2000 ×6.40 | 0.036 | −0.1 / 0 |
+  | `111630_079` dim room | 30 ms ISO 2001 ×4.01 | 30 ms ISO 2000 ×3.06 | 0.130 | −0.4 / 0 |
+  | `111647_033` window | 10 ms ISO 1309 ×1.00 | 10 ms ISO 655 ×1.85 | 1.000 | −0.1 / −1.0 |
+  | `080209_051` window | 30 ms ISO 2006 ×2.42 | 30 ms ISO 1000 ×7.15 | 1.000 | +0.6 / −1.0 |
+  | `134627_119` wall lamp | 10 ms ISO 816 ×1.00 | 10 ms ISO 408 ×2.72 | 1.000 | +0.4 / −1.0 |
+
+- In the app (`ring.ae = on`, now in Merge mode's recipe), the ring copies the rows the meter reads
+  out of every third frame: 2 rows in 16, 1.9 MB, 0.6–1.5 ms on average. A separate AE thread meters
+  the copy (3–8 ms on average) and pairs it with the frame's capture result by timestamp, since
+  either may arrive first. When the decision changes, the camera thread sets the preview to AE off
+  with Lumen's exposure, ISO, a 33.3 ms frame and the boost. The still copies them, so the shutter
+  waits for focus only.
+  - The HAL's AE runs for the first 8 frames: the first frames of a session can be black whatever
+    their result says.
+  - A tap meters around the tapped point. A long press locks Lumen's AE after 8 frames on the new
+    point. Exposure compensation scales the target. The status line shows the boost (e.g.
+    "ISO 108 ×7.9").
+- Bugs found on the way:
+  - The preview template carries a whole-frame AE region with weight 0, which first read as a tap.
+    Spot metering made the key 2.3x the frame-wide one and the preview 1 EV too dark. Only a weighted
+    region under half the frame counts now.
+  - Metering on the ring thread made the camera skip frames. Under load from other apps it took
+    10–90 ms, the ring returned its buffers late (13 ImageReader buffers, 8 held), and one 30 s
+    session fell to 15 fps with 123 frames dropped.
+    - Changing the request about 10 times a second dropped nothing at rest, so the request churn
+      was not the cause.
+    - With the copy and the AE thread, idle sessions drop 0–7 frames, all in the first 5 s,
+      against 0–4 for the HAL's AE.
+  - A still left to the HAL's AE while the preview had AE off came out at 60 ms ×1.6, darker than
+    the preview. The ring then ran at 15 fps (44 and 22 frames dropped in two 5 s windows), so the
+    still keeps Lumen's values.
+  - `ring.snapshot = 0` was documented as "never", but the E23 write test ran at every camera open
+    in Merge mode, once the burst pool existed. It copied 8 frames and wrote 240 MB with fsync to
+    the cache and app storage (1.8 s and 3.2 s). The ring now checks for 0.
+- Results with three presses each, back to back in the wall-lamp scene:
+
+  | | HAL's AE | Lumen's AE |
+  |---|---|---|
+  | ring frames | 10 ms ISO 816 ×1.00 | 10 ms ISO 159 ×6.95 |
+  | RAW blocks clipped, p99.9 | 0.49%, 1.000 | 0.08%, 0.81 |
+  | frames dropped (20 s, 3 presses) | 26 | 9 |
+  | still result after press | 553–621 ms | 489–597 ms |
+  | merged DNG BaselineExposure | 0 EV | +2.98 EV |
+
+  - Rendered 2.4 EV down, the HAL frame's lamp and backlit panels are clipped flat and turn
+    magenta. Lumen's keep their colour and the lamp's shape.
+  - At normal brightness the two look alike, with Lumen's single frame noisier (2.4 EV less light,
+    which the merge averages down).
+- The JPEG (the HAL's single frame) is darker with Lumen's AE:
+  - In the lamp scene it has mean 88 against 103–115, with 0.72% of pixels clipped against 0.3–0.5%,
+    at a higher output exposure (8.5 against 4.2–6.4 ISO·s). The HAL's ISP seems to apply its
+    AE-driven local tone mapping (ADRC) only when its own AE runs. With AE off, the boost is a plain
+    gain: mid-tones come out darker and the JPEG clips what the RAW kept. The preview looks the same
+    way next to Photo mode.
+  - In the dark corner it has mean 39–43 against 70–80. The ring's boost matches the HAL's preview
+    (6–8 against 6.99), but the HAL's still runs 80 ms at ISO 2000 ×6–8 there, about 1.4 EV more
+    than its preview. Lumen's still keeps the preview's exposure, so the JPEG matches the preview and
+    the merged DNG.
+  - In both scenes, the merged DNG is as bright as or brighter than with the HAL's AE.
+- Not done yet:
+  - exposure time from the gyro (longer when still, shorter when moving);
+  - longer frames after the press;
+  - a JPEG rendered by Lumen from the merged DNG, which would remove the HAL's tone mapping from the
+    picture;
+  - 60 Hz flicker (only 50 Hz was seen) and cameras other than 0;
+  - a live check of exposure compensation (the UI path is the same as the HAL's).

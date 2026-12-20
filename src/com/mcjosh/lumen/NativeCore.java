@@ -80,6 +80,37 @@ final class NativeCore {
     /** The capture result keys {@link #mergeDng} reads from a manifest, one per line. */
     static native String mergeResultKeys();
 
+    /**
+     * Lumen's auto exposure (native/src/ae.h) for RAW10 frames of {@code width} x {@code height}:
+     * the CFA arrangement, black level per 2x2 position (row-major), white level, the sensitivity
+     * range's lower end, the maximum analog sensitivity and the shortest exposure. 0 on bad values.
+     */
+    static native long aeCreate(int width, int height, int cfa, float[] black, int white, int isoMin, int isoMax,
+            long exposureMinNs);
+
+    /**
+     * Copies the rows of a RAW10 frame ({@code rowStride} bytes per row) that the meter reads into
+     * the AE (~1.9 MB for 12MP), so the frame can go back to the camera: 0 or a negative errno.
+     */
+    static native int aeStage(long ae, java.nio.ByteBuffer frame, int rowStride);
+
+    /**
+     * Meters the last copy into {@code stats}: the key weighted around (cx, cy) in fractions of the
+     * frame with spread {@code sigma}, p99 and p99.9 of the brightest channel, the clipped fraction
+     * and the milliseconds taken. 0 or a negative errno. Not concurrently with {@link #aeStage}.
+     */
+    static native int aeMeter(long ae, float cx, float cy, float sigma, double[] stats);
+
+    /**
+     * One metered frame and how it was exposed (scene flicker in Hz, -1 = not reported), with
+     * {@code ev} of exposure compensation. When the exposure to request changes, fills {@code out}
+     * (exposure ns, ISO, boost x100) and returns a line describing the decision; otherwise null.
+     */
+    static native String aeUpdate(long ae, double[] stats, long exposureNs, int iso, int boost, int flickerHz,
+            double ev, long[] out);
+
+    static native void aeFree(long ae);
+
     /** Both reports, or why the library is missing. */
     static String report(int w, int h, int iters) {
         if (!AVAILABLE) return "liblumen.so not loaded";

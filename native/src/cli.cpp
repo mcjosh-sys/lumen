@@ -23,6 +23,11 @@
 //       measures the sensor noise (native/src/noise.h): per 2x2 position var = a * level + b in raw
 //       units up to f of the range (default 0.6), from single frames or, --temporal, over time (a
 //       still burst), against the HAL's noise profile and Lumen's calibration
+//   lumen-cli ae [--all] [--key k] [--spot x,y,sigma] <burst.lbf>...
+//       Lumen's auto exposure (native/src/ae.h) on the newest frame (--all: every frame): the meter,
+//       Lumen's exposure, ISO and boost for it (targets without smoothing; --key: the output key;
+//       --spot: meter around x,y with spread sigma, fractions of the frame, as after a tap)
+//       against the HAL's, and the output and RAW exposure differences in EV
 // The merge runs entirely on the GPU (OpenCL) when it is available; --cpu forces the CPU version.
 // --hal-noise: the merge and the DNG's NoiseProfile use the HAL's noise profile even where Lumen
 //   has a noise calibration (native/src/noise.h).
@@ -44,6 +49,7 @@
 #include <string>
 #include <vector>
 
+#include "ae.h"
 #include "lbf.h"
 #include "lumen_core.h"
 #include "dng.h"
@@ -70,7 +76,8 @@ static int usage() {
             "       lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r]"
             " [--pool | --pool-gpu] [--no-cpu] [--plain] [--hal-noise] [--hot dir | --no-hot]\n"
             "       lumen-cli hot <dir> <burst.lbf>...\n"
-            "       lumen-cli noise [--temporal] [--max f] [--bins] <burst.lbf>...\n");
+            "       lumen-cli noise [--temporal] [--max f] [--bins] <burst.lbf>...\n"
+            "       lumen-cli ae [--all] [--key k] [--spot x,y,sigma] <burst.lbf>...\n");
     return 2;
 }
 
@@ -663,6 +670,92 @@ static int cmd_noise(int argc, char** argv) {
     return 0;
 }
 
+// Lumen's auto exposure (native/src/ae.h) on recorded frames: the meter, and Lumen's choice for
+// each frame (targets without smoothing) against what the HAL's AE did.
+static int cmd_ae(int argc, char** argv) {
+    bool all = false;
+    double cx = 0.5, cy = 0.5, sigma = 0.2;
+    AeParams p;
+    std::vector<const char*> files;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--all")) all = true;
+        else if (!strcmp(argv[i], "--key") && i + 1 < argc) p.key = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--spot") && i + 1 < argc) {
+            if (sscanf(argv[++i], "%lf,%lf,%lf", &cx, &cy, &sigma) != 3 || sigma <= 0) return usage();
+        }
+        else if (argv[i][0] == '-') return usage();
+        else files.push_back(argv[i]);
+    }
+    if (files.empty()) return usage();
+    printf("%-24s %2s | HAL %5s %4s %5s | %6s %5s %5s %5s | %8s | Lumen %5s %4s %5s    | out  raw EV | ms\n",
+           "burst", "f", "ms", "ISO", "boost", "key", "p99", "p99.9", "clip%", "scene", "ms", "ISO", "boost");
+    for (const char* path : files) {
+        Burst b;
+        if (!load(path, &b)) return 1;
+        if (!b.raw10) {
+            fprintf(stderr, "%s: not RAW10\n", path);
+            return 1;
+        }
+        const Json& c = b.manifest["characteristics"];
+        const char* base = strrchr(path, '/');
+        base = base ? base + 1 : path;
+        if (!strncmp(base, "burst_", 6)) base += 6;
+        for (int z = all ? 0 : b.count - 1; z < b.count; z++) {
+            int k = z;
+            if (!all) while (k > 0 && b.frames[k].iso == 0) k--;
+            const FrameMeta& m = b.frames[k];
+            if (m.iso == 0) continue;
+            AeSensor s;
+            s.width = b.width;
+            s.height = b.height;
+            s.cfa = b.cfa;
+            memcpy(s.black, m.black, sizeof s.black);
+            s.white = m.white;
+            s.iso_min = static_cast<int>(c["android.sensor.info.sensitivityRange"][size_t{0}].integer(50));
+            s.iso_max = static_cast<int>(c["android.sensor.maxAnalogSensitivity"].integer(2000));
+            s.exposure_min_s = c["android.sensor.info.exposureTimeRange"][size_t{0}].num(1e5) / 1e9;
+            // Timed on a copy (best of 3), as the app meters frames in memory.
+            std::vector<uint8_t> frame(b.frame(k), b.frame(k) + b.frame_bytes);
+            AeStats st;
+            double ms = 1e9;
+            for (int run = 0; run < 3; run++) {
+                const double t0 = now_ms();
+                ae_meter_raw10(frame.data(), b.row_stride, s, cx, cy, sigma, &st);
+                ms = std::min(ms, now_ms() - t0);
+            }
+            // The app's path: the metered rows copied out, then metered. It must agree exactly.
+            std::vector<uint8_t> staged(ae_stage_bytes(s));
+            ae_stage_raw10(frame.data(), b.row_stride, s, staged.data());
+            AeStats ss;
+            ae_meter_staged(staged.data(), s, cx, cy, sigma, &ss);
+            if (ss.key != st.key || ss.p99 != st.p99 || ss.p999 != st.p999 || ss.clipped != st.clipped) {
+                fprintf(stderr, "%s frame %d: the staged meter differs (key %.6f against %.6f)\n", path, k, ss.key,
+                        st.key);
+                return 1;
+            }
+            AeFrame f;
+            f.exposure_s = m.exposure_ns / 1e9;
+            f.iso = m.iso;
+            f.boost = m.boost;
+            const int flicker = static_cast<int>(
+                    b.manifest["frames"][static_cast<size_t>(k)]["result"]["android.statistics.sceneFlicker"].integer(0));
+            f.flicker_hz = flicker == 1 ? 50 : flicker == 2 ? 60 : 0;
+            AeDecision d;
+            if (!ae_target(p, s, st, f, 0, &d)) continue;
+            ae_split(p, s, d.e_out, d.e_raw, f.flicker_hz, &d);
+            const double hal_raw = f.exposure_s * std::min(m.iso, s.iso_max), hal_out = f.exposure_s * m.iso * m.boost / 100.0;
+            const double raw = d.exposure_ns / 1e9 * d.iso, out = raw * d.boost / 100.0;
+            printf("%-24.24s %2d | %9.2f %4d %5.2f | %.4f %5.3f %5.3f %5.2f | %8.3g | %11.2f %4d %5.2f %c%c | %+4.1f %+4.1f | %.2f\n",
+                   base, k, m.exposure_ns / 1e6, m.iso, m.boost / 100.0, st.key, st.p99, st.p999, st.clipped * 100,
+                   d.scene, d.exposure_ns / 1e6, d.iso, d.boost / 100.0, d.highlights ? 'h' : ' ',
+                   d.clipped ? 'c' : ' ', log2(out / hal_out), log2(raw / hal_raw), ms);
+            if (!all) break;
+        }
+        fflush(stdout);
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
     merge_gpu_cache(getenv("LUMEN_CL_CACHE"));
@@ -673,6 +766,7 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[1], "mergecheck")) return cmd_mergecheck(argc, argv);
     if (!strcmp(argv[1], "hot")) return cmd_hot(argc, argv);
     if (!strcmp(argv[1], "noise")) return cmd_noise(argc, argv);
+    if (!strcmp(argv[1], "ae")) return cmd_ae(argc, argv);
     char* out = nullptr;
     if (!strcmp(argv[1], "probe")) {
         out = lumen_cl_probe();
