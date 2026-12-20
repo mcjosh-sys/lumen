@@ -24,6 +24,7 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
@@ -40,6 +41,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * capture results, the camera characteristics and the gyro samples, as an LBF file (docs/lbf.md).
  * With merging on (Merge mode), the press instead (or also) merges the held frames with Lumen's
  * align and merge (liblumen.so) into a DNG, handed to a {@link MergeSink}.
+ * With auto exposure on (Merge mode), Lumen's AE (liblumen.so, native/src/ae.h) meters every third
+ * frame on its own thread and, once the frame's capture result says how it was exposed, decides the
+ * exposure time, ISO and post-RAW boost to request, handed to an {@link AeSink}.
  * The ring has its own thread, so camera-thread work cannot delay frame handling. Bursts are
  * written and merged on a background-priority io thread (the merge's worker threads inherit it).
  */
@@ -51,6 +55,11 @@ final class RawRing {
         /** {@code dng} is a temporary file the sink publishes (and deletes). */
         void onMerged(File dng, int frames, long elapsedMs, String report);
         void onMergeFailed(String message);
+    }
+
+    /** Receives Lumen's exposure decisions (AE thread): what the preview and stills should request. */
+    interface AeSink {
+        void onAe(long exposureNs, int iso, int boost);
     }
 
     /** What a ring records and does at the shutter. */
@@ -67,6 +76,7 @@ final class RawRing {
         boolean mergeGpu = true;     // merge in OpenCL (falls back to the CPU)
         File burstDir;               // LBF bursts, null = off
         MergeSink merge;             // merged DNGs, null = off
+        AeSink ae;                   // Lumen's auto exposure (RAW10 only), null = off
         File workDir;
         File calibrationDir;         // this phone's calibration (the hot-pixel lists), null = none
         SensorManager sensors;
@@ -75,6 +85,7 @@ final class RawRing {
 
     private static final String TAG = CameraController.EXP_TAG;
     private static final long REPORT_MS = 5000, MEMORY_MS = 10000;
+    private static final int AE_SKIP_FRAMES = 8;
 
     final ImageReader reader;
     private final String label;
@@ -89,6 +100,7 @@ final class RawRing {
     private final File calibrationDir; // null: no hot-pixel lists
     private final GyroRecorder gyro;  // null without a gyroscope or with bursts and merging off
     private final String app;         // "Lumen <version>" for the manifest
+    private final AeSink aeSink;      // null: Lumen's AE off
     // The io thread copies, writes and merges bursts. Not THREAD_PRIORITY_BACKGROUND: that moves a
     // thread (and the merge's worker threads, which inherit it) into the background cpuset, the
     // four little cores here, and a merge took 6-9 s instead of ~3.5 s. Nice 4 keeps all eight
@@ -116,6 +128,32 @@ final class RawRing {
     private final MetaJson.ResultKeys resultKeys;   // io thread
     /** Capture results by sensor timestamp (camera thread in, io thread out), the last ~2 s. */
     private final ConcurrentHashMap<Long, TotalCaptureResult> resultsByTs = new ConcurrentHashMap<>();
+
+    // Lumen's AE. The ring thread copies out the rows the meter reads (~1.9 MB of a frame) and the AE
+    // thread meters the copy: metering took 10-90 ms on the busy little cores, and on the ring thread
+    // it held frames back from the camera, which then skipped frames. The AE thread pairs each
+    // metered frame with its capture result (either may come first) by sensor timestamp.
+    private final HandlerThread aeThread;   // null: AE off
+    private final Handler aeH;
+    private volatile long ae;               // native lumen_ae, made by the ring thread at the first frame
+    private boolean aeUnavailable;          // ring thread
+    private volatile boolean aeBusy;        // the AE thread is metering the copy
+    private volatile boolean closing;
+    private int aeStaged;                   // ring thread, per report
+    private double aeStageMs, aeStageMax;
+    // AE thread only.
+    private final HashMap<Long, double[]> aeMetered = new HashMap<>();
+    private final HashMap<Long, long[]> aeExposed = new HashMap<>();
+    private final long[] aeOut = new long[3];
+    private int aeUpdates, aeChanges, aeMeters;
+    private double aeMeterMs, aeMeterMax;
+    private long aeLoggedMs;
+    private String aeLast;
+    // Set by the camera thread: exposure compensation (EV), the metering point and spread (fractions
+    // of the frame) and the AE lock.
+    private volatile double aeEv;
+    private volatile float aeCx = 0.5f, aeCy = 0.5f, aeSigma = 0.2f;
+    private volatile boolean aeHold;
 
     // Camera thread (results), read by the ring thread.
     private final AtomicInteger results = new AtomicInteger(), lost = new AtomicInteger(), failed = new AtomicInteger();
@@ -158,6 +196,9 @@ final class RawRing {
         this.resultKeys = new MetaJson.ResultKeys(c.burstDir == null && c.merge != null && NativeCore.AVAILABLE
                 ? new HashSet<>(Arrays.asList(NativeCore.mergeResultKeys().split("\n"))) : null);
         this.gyro = c.burstDir != null || c.merge != null ? GyroRecorder.start(c.sensors) : null;
+        this.aeSink = c.ae != null && fmt == ImageFormat.RAW10 && NativeCore.AVAILABLE ? c.ae : null;
+        if (c.ae != null && aeSink == null) Log.w(TAG, "ring: Lumen AE needs RAW10 and liblumen.so; off");
+        this.aeThread = aeSink != null ? new HandlerThread("raw-ring-ae") : null;
         this.label = c.format;
         this.hold = c.hold;
         this.seconds = c.seconds;
@@ -170,6 +211,8 @@ final class RawRing {
         ioThread.start();
         h = new Handler(thread.getLooper());
         io = new Handler(ioThread.getLooper());
+        if (aeThread != null) aeThread.start();
+        aeH = aeThread != null ? new Handler(aeThread.getLooper()) : null;
         reader = ImageReader.newInstance(size.getWidth(), size.getHeight(), fmt, maxImages);
         reader.setOnImageAvailableListener(r -> onImage(), h);
         h.postDelayed(this::report, REPORT_MS);
@@ -186,6 +229,17 @@ final class RawRing {
         if (ts != null && savesBursts()) {
             resultsByTs.put(ts, r);
             resultsByTs.keySet().removeIf(k -> k < ts - 2_000_000_000L);
+        }
+        if (ts != null && aeSink != null && !closing) {
+            Long t = r.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+            Integer iso = r.get(CaptureResult.SENSOR_SENSITIVITY), boost = r.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST),
+                    flicker = r.get(CaptureResult.STATISTICS_SCENE_FLICKER);
+            if (t != null && iso != null) {
+                long[] v = {t, iso, boost != null ? boost : 100,
+                        flicker == null ? -1 : flicker == CaptureResult.STATISTICS_SCENE_FLICKER_50HZ ? 50
+                                : flicker == CaptureResult.STATISTICS_SCENE_FLICKER_60HZ ? 60 : 0};
+                aeH.post(() -> aeExposed(ts, v));
+            }
         }
         if (r.get(CaptureResult.SENSOR_NOISE_PROFILE) != null) withNoise.incrementAndGet();
         if (r.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL) != null) withBlack.incrementAndGet();
@@ -250,7 +304,141 @@ final class RawRing {
         }
         held.addLast(img);
         while (held.size() > hold) held.removeFirst().close();
-        if (snapshotAt > 0 && !snapped && poolReady && SystemClock.elapsedRealtime() - startMs >= snapshotAt * 1000L) snapshot();
+        if (aeSink != null) aeStage(img);
+        if (snapshotAt > 0 && !snapped && poolReady && SystemClock.elapsedRealtime() - startMs >= snapshotAt * 1000L) {
+            snapshot();
+        }
+    }
+
+    // ---------------------------------------------------------------- Lumen's AE (ring thread)
+
+    /**
+     * Exposure compensation in EV, the metering point (fractions of the frame, sensor orientation)
+     * and its spread, and whether AE is locked (any thread).
+     */
+    void setAeControls(double ev, float cx, float cy, float sigma, boolean hold) {
+        if (aeSink != null && (ev != aeEv || cx != aeCx || cy != aeCy || sigma != aeSigma || hold != aeHold)) {
+            Log.i(TAG, String.format(Locale.US, "ring AE controls: %+.1f EV, metering at %.2f,%.2f (spread %.2f)%s",
+                    ev, cx, cy, sigma, hold ? ", locked" : ""));
+        }
+        aeEv = ev;
+        aeCx = cx;
+        aeCy = cy;
+        aeSigma = sigma;
+        aeHold = hold;
+    }
+
+    /** Ring thread: copies out what the meter reads, unless the AE thread is still on the last copy. */
+    private void aeStage(Image img) {
+        // A new session's first frames can be black whatever their result says; then every third
+        // frame is enough.
+        if (totalImages <= AE_SKIP_FRAMES || totalImages % 3 != 0 || aeBusy) return;
+        long a = ae;
+        if (a == 0) {
+            if (aeUnavailable) return;
+            a = ae = createAe();
+            if (a == 0) {
+                aeUnavailable = true;
+                Log.e(TAG, "ring: Lumen AE could not start (bad sensor values)");
+                return;
+            }
+        }
+        long t0 = System.nanoTime();
+        if (NativeCore.aeStage(a, img.getPlanes()[0].getBuffer(), rowStride) != 0) return;
+        double ms = (System.nanoTime() - t0) / 1e6;
+        aeStaged++;
+        aeStageMs += ms;
+        aeStageMax = Math.max(aeStageMax, ms);
+        aeBusy = true;
+        final long handle = a, ts = img.getTimestamp();
+        final float cx = aeCx, cy = aeCy, sigma = aeSigma;
+        aeH.post(() -> aeMeter(handle, ts, cx, cy, sigma));
+    }
+
+    // ---------------------------------------------------------------- Lumen's AE (AE thread)
+
+    private void aeMeter(long a, long ts, float cx, float cy, float sigma) {
+        double[] st = new double[5];
+        int rc = NativeCore.aeMeter(a, cx, cy, sigma, st);
+        aeBusy = false;
+        if (rc != 0) return;
+        aeMeters++;
+        aeMeterMs += st[4];
+        aeMeterMax = Math.max(aeMeterMax, st[4]);
+        aeMetered.put(ts, st);
+        aePair(a, ts);
+    }
+
+    private void aeExposed(long ts, long[] v) {
+        long a = ae;
+        if (a == 0) return;
+        aeExposed.put(ts, v);
+        aePair(a, ts);
+    }
+
+    private void aePair(long a, long ts) {
+        double[] st = aeMetered.get(ts);
+        long[] v = aeExposed.get(ts);
+        if (st == null || v == null) {
+            // Results of frames not metered, frames the camera lost: drop what can no longer pair.
+            aeMetered.keySet().removeIf(k -> k < ts - 1_000_000_000L);
+            aeExposed.keySet().removeIf(k -> k < ts - 1_000_000_000L);
+            return;
+        }
+        aeMetered.remove(ts);
+        aeExposed.remove(ts);
+        if (aeHold) return;
+        aeUpdates++;
+        String why = NativeCore.aeUpdate(a, st, v[0], (int) v[1], (int) v[2], (int) v[3], aeEv, aeOut);
+        if (why == null) return;
+        aeChanges++;
+        aeLast = why;
+        long now = SystemClock.elapsedRealtime();
+        if (now - aeLoggedMs >= 1000) {
+            aeLoggedMs = now;
+            Log.i(TAG, "ring AE: " + why);
+        }
+        aeSink.onAe(aeOut[0], (int) aeOut[1], (int) aeOut[2]);
+    }
+
+    private long createAe() {
+        Integer cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
+        android.hardware.camera2.params.BlackLevelPattern bl = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
+        Integer white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL);
+        android.util.Range<Integer> isos = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+        android.util.Range<Long> times = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+        Integer analog = chars.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY);
+        if (cfa == null || cfa > CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR || bl == null
+                || white == null || isos == null || times == null) {
+            return 0;
+        }
+        float[] black = new float[4];
+        for (int i = 0; i < 4; i++) black[i] = bl.getOffsetForIndex(i & 1, i >> 1);
+        int isoMax = analog != null && analog > 0 ? Math.min(analog, isos.getUpper()) : isos.getUpper();
+        long a = NativeCore.aeCreate(frameWidth, frameHeight, cfa, black, white, isos.getLower(), isoMax, times.getLower());
+        if (a != 0) {
+            Log.i(TAG, String.format(Locale.US, "ring: Lumen AE on, ISO %d-%d analog, black %s, white %d",
+                    isos.getLower(), isoMax, Arrays.toString(black), white));
+        }
+        return a;
+    }
+
+    /** Ring thread: the copy statistics for the report line; the AE thread logs its own. */
+    private String aeReport(long t) {
+        if (aeSink == null) return "";
+        String r = String.format(Locale.US, "; AE copies %d (%.2f/%.2f ms mean/max)",
+                aeStaged, aeStaged > 0 ? aeStageMs / aeStaged : 0, aeStageMax);
+        aeStaged = 0;
+        aeStageMs = aeStageMax = 0;
+        aeH.post(() -> {
+            Log.i(TAG, String.format(Locale.US, "ring AE t=%ds: %d metered (%.2f/%.2f ms mean/max), %d updates, %d changes%s%s",
+                    t, aeMeters, aeMeters > 0 ? aeMeterMs / aeMeters : 0, aeMeterMax, aeUpdates, aeChanges,
+                    aeHold ? ", locked" : "", aeLast != null ? ", last " + aeLast : ""));
+            aeMeters = aeUpdates = aeChanges = 0;
+            aeMeterMs = aeMeterMax = 0;
+            aeLast = null;
+        });
+        return r;
     }
 
     private static long[] add(long[] a, int i, long v) {
@@ -272,10 +460,10 @@ final class RawRing {
         maxGap = Math.max(maxGap, max);
         int res = results.get(), lo = lost.get(), fa = failed.get();
         Log.i(TAG, String.format(Locale.US,
-                "ring t=%ds: %d frames, %.1f fps (median gap %.1f ms, max %.1f), %d dropped, %d lost, %d failed, %d results, late %.0f/%.0f ms (median/p95), held %d%s",
+                "ring t=%ds: %d frames, %.1f fps (median gap %.1f ms, max %.1f), %d dropped, %d lost, %d failed, %d results, late %.0f/%.0f ms (median/p95), held %d%s%s",
                 t, windowImages, med > 0 ? 1e9 / med : 0, med / 1e6, max / 1e6, dropped, lo - lastLost, fa - lastFailed,
                 res - lastResults, l.length > 0 ? l[l.length / 2] / 1e6 : 0, l.length > 0 ? l[l.length * 95 / 100] / 1e6 : 0,
-                held.size(), acquireFails > 0 ? ", " + acquireFails + " acquire failures" : ""));
+                held.size(), acquireFails > 0 ? ", " + acquireFails + " acquire failures" : "", aeReport(t)));
         lastResults = res;
         lastLost = lo;
         lastFailed = fa;
@@ -571,12 +759,20 @@ final class RawRing {
      * and its write (queued before the free) sees a valid pool.
      */
     void close() {
+        closing = true;
         reader.setOnImageAvailableListener(null, null);
         if (gyro != null) gyro.stop();
         h.post(() -> {
             for (Image i : held) i.close();
             held.clear();
             reader.close();
+            if (aeThread != null) {
+                // Queued behind any metering of the last copy.
+                long a = ae;
+                ae = 0;
+                if (a != 0) aeH.post(() -> NativeCore.aeFree(a));
+                aeThread.quitSafely();
+            }
             io.post(() -> {
                 long p = pool;
                 pool = 0;

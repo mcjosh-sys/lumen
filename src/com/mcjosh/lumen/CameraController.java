@@ -71,6 +71,7 @@ final class CameraController {
             "org.codeaurora.qcamera3.iso_exp_priority.use_iso_value", Integer.class);
     /** Longest exposure the Pro preview uses; longer shutter speeds apply to the still only. */
     private static final long PREVIEW_MAX_EXPOSURE_NS = 125_000_000L;
+    private static final long LUMEN_AE_FRAME_NS = 33_333_333L;   // Lumen's AE runs the preview at 30 fps
     /** Pro limits: ISO through the QTI keys (above 2000 is digital gain) and the longest shutter offered. */
     private static final int MIN_ISO = 50, MAX_ISO = 6400;
     private static final long MIN_EXPOSURE_NS = 125_000L, MAX_EXPOSURE_NS = 30_000_000_000L;
@@ -144,6 +145,10 @@ final class CameraController {
     private final java.util.Set<Long> rawDropped = new java.util.HashSet<>();   // failed shots' RAW timestamps
     private final List<PhysOut> physOuts = new ArrayList<>();   // experiment: physical camera streams
     private RawRing ring;            // experiment E23: RAW ring on the repeating request
+    // Lumen's AE (ring.ae, Merge mode): the ring's latest decision, which preview and stills request
+    // with the HAL's AE off. Null until the ring's first decision: the HAL's AE runs until then.
+    private Long aeExposureNs;
+    private int aeIso, aeBoost;
 
     /**
      * An experiment stream bound to one physical camera, with the current shot's frame and physical
@@ -402,8 +407,9 @@ final class CameraController {
         listener.onBusy(pendingCapture, "");
         armWatchdog(manualShutter() ? manualExposureNs : 0);
         afTriggered = false;
-        // With both Pro values manual, AE is off and there is nothing to wait for.
-        if (proAllManual() || (focusSettled() && exposureSettled())) {
+        // With both Pro values manual, or Lumen's AE in charge, the HAL's AE is off and there is
+        // nothing to wait for but focus.
+        if (proAllManual() || (focusSettled() && (lumenAe() || exposureSettled()))) {
             // Like MIUI (AF_TRIGGER stays IDLE): no lock sequence when 3A has already settled.
             captureStill();
         } else if (lens.hasAf && !focusSettled()) {
@@ -594,6 +600,7 @@ final class CameraController {
 
     private void createSession() {
         final int gen = generation;
+        aeExposureNs = null;   // a new session starts on the HAL's AE (Lumen's takes over if the ring has it)
         Size ps = exp.previewSize != null ? exp.previewSize : lens.previewSize;
         Size stillSize = exp.stillSize != null ? exp.stillSize : lens.jpegSize;
         int stillFormat = exp.stillFormat != null ? exp.stillFormat : ImageFormat.JPEG;
@@ -651,7 +658,14 @@ final class CameraController {
                 c.calibrationDir = new File(app.getFilesDir(), "calibration");
                 c.sensors = app.getSystemService(android.hardware.SensorManager.class);
                 c.writeTestDirs = new File[] {cacheDir, experimentFile.getParentFile()};
+                final RawRing[] self = new RawRing[1];
+                if (exp.ringAe) {
+                    c.ae = (t, iso, boost) -> post(() -> {
+                        if (gen == generation && ring != null && ring == self[0]) applyLumenAe(t, iso, boost);
+                    });
+                }
                 ring = RawRing.create(c);
+                self[0] = ring;
                 if (ring != null) outs.add(new OutputConfiguration(ring.reader.getSurface()));
             }
             if (exp.extraYuv != null) {
@@ -722,6 +736,7 @@ final class CameraController {
         preview.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps);
         preview.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked);
         applyManual(preview, true);
+        if (lumenAe()) setLumenAe(preview);
         bump3a(true);
         meteredProduct = 0;
         meterSaturated = false;
@@ -802,6 +817,54 @@ final class CameraController {
         }
         b.set(CaptureRequest.CONTROL_MODE, exposure != null ? CaptureRequest.CONTROL_MODE_OFF : CaptureRequest.CONTROL_MODE_AUTO);
         b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure);
+    }
+
+    private boolean lumenAe() {
+        return aeExposureNs != null;
+    }
+
+    /** Lumen's AE decided new values (camera thread): the preview requests them from now on. */
+    private void applyLumenAe(long exposureNs, int iso, int boost) {
+        boolean first = aeExposureNs == null;
+        aeExposureNs = exposureNs;
+        aeIso = iso;
+        aeBoost = boost;
+        if (first) {
+            Log.i(TAG, String.format(Locale.US, "Lumen AE takes over: %.2f ms, ISO %d, boost %.2f",
+                    exposureNs / 1e6, iso, boost / 100.0));
+        }
+        if (preview == null) return;
+        setLumenAe(preview);
+        // During a capture the request is re-sent when it ends (unlock()).
+        if (state == PREVIEW) repeat();
+    }
+
+    /** The HAL's AE off, Lumen's exposure, ISO and post-RAW boost on, at 30 fps. */
+    private void setLumenAe(CaptureRequest.Builder b) {
+        b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, aeExposureNs);
+        b.set(CaptureRequest.SENSOR_SENSITIVITY, aeIso);
+        b.set(CaptureRequest.SENSOR_FRAME_DURATION, Math.max(LUMEN_AE_FRAME_NS, aeExposureNs));
+        b.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, aeBoost);
+    }
+
+    /**
+     * Hands the ring what Lumen's AE takes from the UI: exposure compensation, the tapped metering
+     * point (else the frame's centre, widely weighted) and the AE lock.
+     */
+    private void pushAeControls() {
+        float cx = 0.5f, cy = 0.5f, sigma = 0.2f;
+        MeteringRectangle[] m = preview.get(CaptureRequest.CONTROL_AE_REGIONS);
+        Rect a = lens.activeArray;
+        // A tap's region (doFocus); the template's default is the whole frame with no weight.
+        if (m != null && m.length > 0 && m[0].getMeteringWeight() > 0 && a != null
+                && m[0].getWidth() < a.width() / 2 && m[0].getHeight() < a.height() / 2) {
+            Rect r = m[0].getRect();
+            cx = (r.exactCenterX() - a.left) / a.width();
+            cy = (r.exactCenterY() - a.top) / a.height();
+            sigma = 0.06f;
+        }
+        ring.setAeControls(evSteps * lens.evStep, cx, cy, sigma, aeLocked);
     }
 
     /**
@@ -905,6 +968,7 @@ final class CameraController {
 
     private void repeat() {
         if (session == null) return;
+        if (ring != null) pushAeControls();
         try {
             session.setRepeatingRequest(preview.build(), previewCallback, bg);
         } catch (CameraAccessException | IllegalStateException e) {
@@ -1000,7 +1064,7 @@ final class CameraController {
                         || af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
                         || timedOut();
                 if (!locked) break;
-                if (ae == null || ae == CaptureResult.CONTROL_AE_STATE_CONVERGED
+                if (lumenAe() || ae == null || ae == CaptureResult.CONTROL_AE_STATE_CONVERGED
                         || ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
                         || ae == CaptureResult.CONTROL_AE_STATE_LOCKED) {
                     captureStill();
@@ -1040,6 +1104,8 @@ final class CameraController {
         boolean focused = !lens.hasAf || (lastAfState != null
                 && (lastAfState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
                     || lastAfState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED));
+        // Lumen's AE reports no state: give it a few frames on the new metering point instead.
+        if (lumenAe()) return focused && freshFrames >= 8;
         return focused && freshFrames >= 3 && ae != null && (ae == CaptureResult.CONTROL_AE_STATE_CONVERGED
                 || ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED);
     }
@@ -1084,6 +1150,11 @@ final class CameraController {
         if (lens.zoomRange != null) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
         planStill();
         applyManual(b, false);
+        if (lumenAe()) {
+            setLumenAe(b);
+            Log.i(TAG, String.format(Locale.US, "Lumen AE still: %.2f ms, ISO %d, boost %.2f",
+                    aeExposureNs / 1e6, aeIso, aeBoost / 100.0));
+        }
         if (!exp.still.isEmpty()) {
             List<String> errors = new ArrayList<>();
             Experiment.apply(b, exp.still, errors);
@@ -1454,6 +1525,8 @@ final class CameraController {
         Float fd = r.get(CaptureResult.LENS_FOCUS_DISTANCE);
         String shutter = shutterText(exp);
         String isoText = iso == null ? "?" : String.valueOf(iso);
+        Integer boost = r.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
+        if (lumenAe() && boost != null && boost > 100) isoText += String.format(Locale.US, " ×%.1f", boost / 100.0);
         if (proMetering() && meteredProduct > 0) {
             // One value on auto: show what the still will use ("A" marks the computed value, "≥"
             // a metering at the preview's limits) and how far a clamped value leaves the shot from

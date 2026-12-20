@@ -77,6 +77,31 @@ LUMEN_API const char* lumen_merge_result_keys(void);
 // dir (deleted afterwards), timing each step.
 LUMEN_API char* lumen_pool_bench(int count, size_t bytes, const char* dir);
 
+// Lumen's auto exposure for the RAW ring (native/src/ae.h). lumen_ae_create takes the frame size,
+// the CFA arrangement (android.sensor.info.colorFilterArrangement), the black level per 2x2
+// position (row-major), the white level, the sensitivity range's lower end, the maximum analog
+// sensitivity and the shortest exposure; null on bad arguments.
+typedef struct lumen_ae lumen_ae;
+LUMEN_API lumen_ae* lumen_ae_create(int width, int height, int cfa, const float black[4], float white, int iso_min,
+                                    int iso_max, int64_t exposure_min_ns);
+// Copies the rows of a packed RAW10 frame (bytes long, row_stride bytes per row) that the meter reads
+// into ae (~0.5 ms for 12MP), so the frame can go back to the camera before metering. 0 or -EINVAL.
+// lumen_ae_meter_staged then meters that copy, the key weighted around (cx, cy) in fractions of the
+// frame with spread sigma (0.5, 0.5, 0.2: the whole frame): stats gets the key, p99 and p99.9 of the
+// brightest channel, the clipped fraction and the milliseconds taken. Stage and meter may run on
+// different threads, one at a time.
+#define LUMEN_AE_STATS 5
+LUMEN_API int lumen_ae_stage_raw10(lumen_ae* ae, const void* data, size_t bytes, int row_stride);
+LUMEN_API int lumen_ae_meter_staged(const lumen_ae* ae, float cx, float cy, float sigma,
+                                    double stats[LUMEN_AE_STATS]);
+// One metered frame and what the camera did for it (exposure, ISO, boost x100, the scene flicker in
+// Hz: 50, 60, 0 none, -1 not reported), with ev of exposure compensation. out gets the exposure in
+// ns, ISO and boost x100 to request and report (if not null) a line describing the decision.
+// Returns 1 when they changed, 0 when not (or the frame had nothing usable), -EINVAL.
+LUMEN_API int lumen_ae_update(lumen_ae* ae, const double stats[LUMEN_AE_STATS], int64_t exposure_ns, int iso,
+                              int boost, int flicker_hz, double ev, int64_t out[3], char* report, size_t report_len);
+LUMEN_API void lumen_ae_free(lumen_ae* ae);
+
 #ifdef __cplusplus
 }
 #endif
