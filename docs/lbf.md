@@ -62,7 +62,8 @@ UTF-8 JSON. Readers must ignore keys they do not know.
 ```
 
 `result` and `characteristics` hold every key the camera reports, public and vendor, by its
-Camera2 name. Values:
+Camera2 name. Merge mode never saves its manifest: the copy it hands to the merge in memory holds
+only the result keys the merge reads (`kMergeResultKeys` in `native/src/lbf.cpp`). Values:
 
 | Java type | JSON |
 |---|---|

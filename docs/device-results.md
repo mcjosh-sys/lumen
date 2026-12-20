@@ -894,3 +894,47 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
 - Next: the merge kernel (~325 ms in the app) is now the largest step. It needs fewer live values
   per item, for example four items per row with radix-4 steps and sub-group shuffles
   (`cl_qcom_subgroup_shuffle` is available). Then hot pixels (3.10).
+
+## 3.3: burst metadata at the shutter (2026-12-20, harness `exp/merge-gpu.txt`, `exp/burst.txt` with `ring.merge = on`)
+- At each press, before the merge job starts, the io thread writes the manifest JSON. In Merge
+  mode the native merge then parses it. Before this step that took 89–206 ms for the JSON
+  (this morning) and 26–138 ms for the parse (12-18 sessions, hot phone up to 802 ms of JSON).
+- A frame's result has ~220 keys and ~115 KB of JSON. The Qualcomm `bayer_grid` and
+  `bayer_exposure` r/g/b statistics are ~16 KB each and the lens-shading map 11 KB. Eight frames
+  with the characteristics and gyro make ~910 KB.
+- Breakdown for the 8 results:
+  - `CaptureResult.getKeys()` took 74–87 ms, 9–11 ms per result. It reflects over
+    CaptureResult's fields, rebuilds every vendor key and reads every value to see which are set.
+  - `get()` of the keys took 6–7 ms. The slowest single read was ~40 µs, a statistics grid.
+  - Writing the JSON took 8–11 ms.
+- Changes:
+  - **Result keys learned once.** At result 30 (about 1 s in), the ring posts the
+    characteristics JSON and the key list to the io thread, off the shutter path (21–51 ms). The
+    key list is that result's `getKeys()` plus the camera's available result keys. A burst
+    then calls `get()` on each known key and skips those that aren't set. After each burst, the
+    newest result's keys are added (8–23 ms, after the merge), so keys that appear later are
+    written from the next burst on. In the app the written keys were compared with `getKeys()`
+    for 16 results: the same keys, none missing, none extra.
+  - **Primitive arrays without reflection.** `int[]`, `float[]` and the other primitive arrays
+    are written directly instead of boxing each element through `Array.get`, with the same text.
+    Writing the 8 results took 16 ms of CPU time against 26–27 ms, measured within one burst on
+    the same data, alternating.
+  - **Merge mode writes only the result keys the merge reads.** Without an LBF to save, the
+    manifest only feeds the merge. `kMergeResultKeys` (`lbf.cpp`, read through
+    `NativeCore.mergeResultKeys()`) lists the 14 result keys that `parse_manifest()` and the DNG
+    writer read. The manifest drops from ~910 KB to 113 KB, most of it the characteristics, the
+    lens-shading maps and the gyro. A burst rewritten with only those keys gives a byte-identical
+    DNG with `lumen-cli dng`, on the GPU and on the CPU.
+- In the app (8 frames, four presses per 30 s session, phone cooled to 45 °C first):
+
+  | Build | Manifest | JSON (results) | Manifest parse | Merge job total |
+  |---|---|---|---|---|
+  | before | ~910 KB | 89–206 ms (80–160) | 26–138 ms | — |
+  | now, LBF saved too | ~910 KB | 17–24 ms (14–21) | 22–37 ms | 728–759 ms |
+  | now, Merge mode | 113 KB | 5–8 ms (4–8) | 2–4 ms | 721–756 ms |
+
+  - In a full-manifest session on a hot phone, the first press took 88 ms of JSON, right after
+    start-up.
+  - Dropped frames follow the earlier pattern: about 5 at start-up, then about 2 per press while
+    the burst is copied.
+- Next: the merge kernel (~340 ms) is the largest step, then hot pixels (3.10).
