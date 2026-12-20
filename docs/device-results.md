@@ -1158,3 +1158,115 @@ Camera 4, Photo recipe (op 0x8001, module 163, MFNR on), zoom set by `all.androi
     listed are among them.
   - The merge step took 480–505 ms and the job 556–616 ms, including 42–119 ms of DNG writing. The
     ring dropped 10 frames in 29 s.
+
+## 3.10: noise (2026-12-20, `lumen-cli noise`, harness manual-exposure bursts, `exp/merge-gpu.txt`)
+- The merge's Wiener weights and the DNG's NoiseProfile used the HAL's `android.sensor.noiseProfile`.
+  Android's model is var = S·x + O with x the level as a fraction of the range; in raw units
+  var = a·level + b with a = S·959 and b = O·959² on camera 0. The HAL's S and O are the same at every
+  CFA position, with S ∝ ISO and O roughly ∝ ISO² (S 0.00303, O 2.78e-05 at ISO 2000).
+- Over time on the still burst `080209_051` (ISO 2000, 30 ms), the variance at each pixel across the
+  8 frames is a quarter of the HAL's model:
+  - var = 0.69·level + 3.7 DN² at all four CFA positions, with fit residuals of 2–3% rms. The HAL's
+    model is var = 2.91·level + 25.6.
+  - The frames are independent: the residuals of neighbouring frames correlate at −0.143 (−1/7 is
+    the value for 8 independent frames), and var(f_a − f_b)/2 is 6.40–6.42 DN² for every pair at
+    2–8 DN. So there is no temporal filtering.
+- Single-frame estimate (`noise_add_frame`, for handheld bursts):
+  - On each colour plane, 2x2 Haar blocks of same-colour pixels give the level and the diagonal
+    detail D, whose variance is the noise for white noise whatever the gradient.
+  - Blocks whose horizontal or vertical detail exceeds 4σ of a first fit are dropped as texture, and
+    D is cut at 4σ.
+  - On `080209_051` it gives a slope 2% below to 2% above the variance over time, and an offset
+    2–3% below.
+  - A median of D² is quantised by the integer data, and a 3σ cut biased the slope 9% low.
+- Over time, the light can change during a burst. At ISO 200 and 200 ms, the last frame's mean rose
+  1.6 DN, at a mean only about 3.6 DN above black. The over-time fit therefore scales each frame to
+  the burst's mean level first. That took the ISO 800 slopes from 0.301–0.329 to 0.289–0.296; the
+  single-frame estimate gives 0.282–0.292.
+- Calibration: two series of manual-exposure ring bursts (`preview.android.control.aeMode:byte = 0`,
+  sensitivity, exposure and frame duration), with ISO × exposure held at 40000 ISO·ms (ISO 2000 at
+  20 ms to ISO 50 at 800 ms).
+  - The first series was handheld (single-frame estimates). The second was taken with the phone lying
+    still (0.6–1.2 px of travel; the ISO 50 burst 7.5 px), giving variance over time.
+  - Bursts over 100 ms lost their oldest capture results; the settings were fixed, so all their
+    frames were used.
+  - The table in `noise.cpp`: over time at ISO 400–2000, single-frame (green positions) at ISO
+    50–200. Slope a (DN per DN) and offset b (DN²), with the HAL as a multiple:
+
+  | ISO | a | b | HAL a | HAL b |
+  |---|---|---|---|---|
+  | 50 | 0.0188 | 0.25 | x4.6 | x2.4 |
+  | 100 | 0.0386 | 0.39 | x4.1 | x1.7 |
+  | 200 | 0.0756 | 0.36 | x4.0 | x2.3 |
+  | 400 | 0.146 | 0.67 | x4.0 | x2.4 |
+  | 800 | 0.294 | 1.1 | x4.0 | x4.1 |
+  | 1600 | 0.538 | 2.49 | x4.3 | x6.6 |
+  | 2000 | 0.690 | 3.6 | x4.2 | x7.1 |
+
+  - The slope per ISO unit falls from about 3.8e-4 at ISO 50–200 to 3.4e-4 at ISO 1600–2000. The
+    offset grows roughly with ISO². At low ISO it includes some dark current from the long exposures.
+  - At ISO 1309 (`111647`, bright window, 10 ms) the single-frame slope is 0.469, 4% above the
+    table's interpolation.
+- Checked against the calibration, over time on the still series:
+  - At ISO 400–2000 the slope is within 0–2% at all four positions, and the offset within 4%
+    except ISO 800 (x0.88–1.15 by position). Fit residuals are 0.3–5.6% rms.
+  - At ISO 100, green is within 6%, while red and blue read 1–22% lower, also over time. They have
+    only 3–4 bins in this dim scene, but this may be real.
+  - ISO 200 is x0.84–0.96, from the light change that the gain doesn't fully undo.
+  - The single-frame slopes of red and blue at ISO 50–200 read 4–27% below green in both series.
+    From ISO 400 up the positions mostly agree. In the darkest scenes, with only 3–6 bins, any
+    position can be off by up to 15%.
+- ISO 3200: the HAL accepts and reports it (S 0.00483, O 7.07e-05) with a post-RAW boost of 100. But
+  the RAW has the slope of ISO 2000 (0.70–0.79 single-frame) and no missing codes, so it is the ISO
+  2000 RAW (`maxAnalogSensitivity` 2000, `sensitivityRange` 50–2000). The extra gain comes after
+  the RAW. Lumen's AE has to stop the ring at ISO 2000, and `noise_calibrated` clamps to
+  `maxAnalogSensitivity`.
+- The merge: c in A = |D|² / (|D|² + c·2·Σwin²·var) stays at 8, the HDR+ paper's value. With the
+  HAL's model that c acted like about 36. Compared on four bursts (CPU merge, all 8 frames):
+  - The noise left is measured as the variance cut: mean D² of the reference over that of the merge,
+    on blocks that are flat in the reference.
+  - The outliers are the 16x16 blocks of each Bayer plane where merge − reference, averaged over the
+    block's 64 same-colour pixels, is beyond 3 or 5 of the reference's σ for that mean. The other
+    bursts have no moving subject: `111538` and `111545` are handheld, and `080209` is still. Of
+    187000 blocks, Gaussian noise at the spread each setting leaves (0.96σ before, 0.78σ at c 8)
+    would put about 350 and 20 beyond 3σ.
+  - The variance cuts are for levels below 128 DN. Still: `080209`; handheld: `111538` and `111630`.
+
+  | Setting | Variance cut, still / handheld | Mean Wiener weight | Outliers 3σ / 5σ, moving hand `111630` | Other bursts |
+  |---|---|---|---|---|
+  | HAL model, c 8 (before) | 9.0–10.1 / 10.1–11.6 | 0.02–0.03 | 2612 / 27 | 366–482 / 0–4 |
+  | calibrated, c 36 | 9.0–9.9 / 9.9–11.6 | 0.03 | 2021 / 22 | 312–448 / 0–4 |
+  | calibrated, c 16 | 8.1–8.7 / 8.8–9.9 | 0.06 | 255 / 1 | 117–149 / 0 |
+  | calibrated, c 8 (now) | 6.7–7.0 / 7.1–7.7 | 0.10–0.11 | 16 / 0 | 19–26 / 0 |
+  | calibrated, c 4 | | | 1 / 0 | 0–1 / 0 |
+
+  - A plain average of 8 frames cuts the variance 8x. The cut above 8 with the HAL's model comes
+    from fading moving detail and from the random tile offsets in flat areas, which mix neighbouring
+    pixels.
+  - c 8 cuts the variance about 7x (2.6–2.8x in σ against √8 = 2.83). A pairwise Wiener merge always
+    rejects some pure noise: the mean weight for an exponential |D|² at c 8 is about 0.1.
+  - In 400x400 crops of `111630`, the merge with the HAL's model fades the lower half of a thin cable
+    that moved during the burst. c 16 keeps more of it, and c 8 keeps it closest to the reference,
+    with slightly more grain.
+  - The merged noise is about the single-frame noise / 7 at c 8. The DNG's NoiseProfile divides by
+    the frame count, 8.
+- In code:
+  - `noise.h`/`noise.cpp`: both estimators, the line fit and `noise_calibrated()`. The table is keyed
+    by device model, camera id and frame size, interpolated in ISO and clamped to
+    `maxAnalogSensitivity`.
+  - `merge_inputs` uses the calibration where it has one, or the newest frame's profile otherwise (or
+    with `MergeParams::hal_noise`).
+  - The DNG's NoiseProfile carries the merge's model. The merged DNG of `080209_051` now gives
+    a = 0.690 and b = 3.60 per frame (HAL 2.909 and 25.55).
+  - `lumen-cli noise [--temporal] [--max f] [--bins]`; `--hal-noise` on `merge`, `dng` and
+    `mergecheck`.
+  - The GPU merge still matches the CPU merge (same offsets, values within 0.5 DN) on three bursts,
+    including ISO 800.
+- In the app (Merge mode, 4 presses): every report says "noise model calibrated". The merge step took
+  498–529 ms, as before, and the totals were 618–639 ms. The first press's DNG write took 397 ms.
+- Not done in 3.10 yet:
+  - the black level against temperature and the fixed-pattern noise (both need dark frames, with the
+    lens covered);
+  - cameras 2 and 3;
+  - per-position slopes at low ISO;
+  - the noise of the 108MP mode.
