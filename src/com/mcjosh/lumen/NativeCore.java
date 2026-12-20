@@ -61,10 +61,14 @@ final class NativeCore {
      * "error:". {@code threads} 0 = all cores (they inherit the caller's priority). With {@code gpu}
      * the merge runs in OpenCL, falling back to the CPU if that fails. Hot pixels are replaced
      * first: those the camera's list in {@code hotDir} holds (null: no list), and those the burst
-     * shows if the camera moved, which the list then counts.
+     * shows if the camera moved, which the list then counts. With {@code jpegPath} (else null),
+     * Lumen's photo of the merge is written there first (native/src/photo.h), its EXIF holding the
+     * manifest's orientation; {@code photo} (or null) is { exposure compensation in stops, metering
+     * spot x, y and spread as fractions of the frame }. A failed photo leaves no file and the report
+     * says why ("photo error: ...").
      */
     static native String mergeDng(long pool, int count, byte[] manifest, String path, String software, int threads,
-            boolean gpu, String hotDir);
+            boolean gpu, String hotDir, String jpegPath, double[] photo);
 
     /**
      * Builds the GPU merge and alignment kernels ahead of the first merge, or loads them from

@@ -13,6 +13,7 @@
 #include "lumen_core.h"
 #include "merge_cl.h"
 #include "noise.h"
+#include "photo.h"
 #include "pool.h"
 
 namespace lumen {
@@ -176,7 +177,7 @@ extern "C" LUMEN_API const char* lumen_merge_result_keys(void) { return kMergeRe
 
 extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const char* manifest, size_t manifest_len,
                                            const char* path, const char* software, int threads, int flags,
-                                           const char* hot_dir) {
+                                           const char* hot_dir, const char* jpeg_path, const double* photo) {
     double t0 = now_ms();
     Burst b;
     std::string err;
@@ -224,12 +225,48 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
         }
     }
     double t2 = now_ms();
+    // The photo first: it is what the user sees.
+    std::string photo_report;
+    if (jpeg_path && *jpeg_path) {
+        PhotoParams pp;
+        pp.threads = threads;
+        pp.frames = count;
+        pp.noise_s = run.noise_s[0];
+        pp.noise_o = run.noise_o[0];
+        if (photo) {
+            pp.ev = photo[0];
+            pp.meter_cx = photo[1];
+            pp.meter_cy = photo[2];
+            pp.meter_sigma = photo[3];
+        }
+        Rgb8 img;
+        PhotoInfo pi;
+        std::string perr;
+        char pb[320];
+        if (!render_photo(b, b.frames[run.ref], run.out.data(), pp, &img, &pi)) {
+            photo_report = "; photo error: render failed";
+        } else {
+            double j0 = now_ms();
+            if (!write_jpeg(jpeg_path, img, 95, b.orientation, &perr)) {
+                remove(jpeg_path);
+                photo_report = "; photo error: " + perr;
+            } else {
+                snprintf(pb, sizeof pb,
+                         "; photo %.0f ms (stats %.0f, grid %.0f, render %.0f; key %.4f, scene %.2e, SNR %.1f, gain %+.2f EV,"
+                         " highlights %.2f, chroma radius %d), JPEG %.0f ms",
+                         j0 - t2, pi.stats_ms, pi.grid_ms, pi.render_ms, pi.key, pi.scene, pi.snr, pi.gain_ev,
+                         pi.compression, pi.chroma_radius, now_ms() - j0);
+                photo_report = pb;
+            }
+        }
+    }
+    const double tp = now_ms();
     DngOptions o;
     o.frames_merged = count;
     o.software = software ? software : "Lumen";
     o.noise_s = run.noise_s[0];
     o.noise_o = run.noise_o[0];
-    if (!write_dng(path, b, b.frames[run.ref], run.out.data(), o, &err)) return dup("error: DNG: " + err);
+    if (!write_dng(path, b, b.frames[run.ref], run.out.data(), o, &err)) return dup("error: DNG: " + err + photo_report);
     double t3 = now_ms();
     const MergeStats& st = run.stats;
     char buf[512];
@@ -255,7 +292,7 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
                  "ok: %d frames, reference %d; %s %.0f ms, merge %.0f ms all on the GPU (%s %.0f, unpack %.0f, "
                  "align %.0f, merge %.0f), DNG %.0f ms; GPU align kernels %.0f ms, merge kernels %.0f ms, read %.0f ms",
                  count, run.ref, st.gpu_import ? "manifest" : "manifest + lock", t1 - t0, t2 - t1,
-                 st.gpu_import ? "import" : "upload", st.gpu_upload_ms, st.gray_ms, st.align_ms, st.merge_ms, t3 - t2,
+                 st.gpu_import ? "import" : "upload", st.gpu_upload_ms, st.gray_ms, st.align_ms, st.merge_ms, t3 - tp,
                  st.gpu_align_ms, st.gpu_kernel_ms, st.gpu_read_ms);
         report = buf;
         if (st.gpu_build_ms > 0) {
@@ -267,12 +304,12 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
             report += buf;
         }
         if (!import_error.empty()) report += "; pool import failed: " + import_error;
-        return dup(report + hot_report);
+        return dup(report + photo_report + hot_report);
     }
     snprintf(buf, sizeof buf,
              "ok: %d frames, reference %d; unpack %.0f ms, merge %.0f ms (align %.0f, %s %.0f), DNG %.0f ms",
              count, run.ref, t1 - t0 + run.unpack_ms, t2 - t1 - run.unpack_ms, st.align_ms, st.gpu ? "GPU" : "CPU",
-             st.merge_ms, t3 - t2);
+             st.merge_ms, t3 - tp);
     report = buf;
     if (st.gpu) {
         snprintf(buf, sizeof buf, "; GPU upload %.0f ms, kernels %.0f ms, read %.0f ms", st.gpu_upload_ms,
@@ -286,5 +323,5 @@ extern "C" LUMEN_API char* lumen_merge_dng(lumen_pool* pool, int count, const ch
         report += "; GPU unavailable: " + st.gpu_error;
     }
     if (st.gpu && !st.gpu_error.empty()) report += "; full GPU pipeline failed: " + st.gpu_error;
-    return dup(report + hot_report);
+    return dup(report + photo_report + hot_report);
 }

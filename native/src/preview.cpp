@@ -18,26 +18,6 @@ uint8_t srgb8(float v) {
     return static_cast<uint8_t>(s * 255.f + 0.5f);
 }
 
-Rgb8 rotate(const Rgb8& in, int degrees) {
-    degrees = ((degrees % 360) + 360) % 360;
-    if (degrees == 0) return in;
-    Rgb8 out;
-    bool swap = degrees == 90 || degrees == 270;
-    out.w = swap ? in.h : in.w;
-    out.h = swap ? in.w : in.h;
-    out.px.resize(in.px.size());
-    for (int y = 0; y < in.h; y++) {
-        for (int x = 0; x < in.w; x++) {
-            int ox, oy;
-            if (degrees == 90) { ox = in.h - 1 - y; oy = x; }
-            else if (degrees == 180) { ox = in.w - 1 - x; oy = in.h - 1 - y; }
-            else { ox = y; oy = in.w - 1 - x; }
-            memcpy(&out.px[(static_cast<size_t>(oy) * out.w + ox) * 3], &in.px[(static_cast<size_t>(y) * in.w + x) * 3], 3);
-        }
-    }
-    return out;
-}
-
 }  // namespace
 
 Rgb8 render(const Burst& b, const float* bayer, const FrameMeta& m, const RenderOptions& o) {
@@ -108,7 +88,7 @@ Rgb8 render(const Burst& b, const float* bayer, const FrameMeta& m, const Render
             }
         }
     }
-    return o.rotate ? rotate(img, b.orientation) : img;
+    return o.rotate ? rotate_rgb(img, b.orientation) : img;
 }
 
 bool write_png(const char* path, const Rgb8& img, std::string* err) {

@@ -58,10 +58,16 @@ LUMEN_API void lumen_pool_unlock(lumen_pool* p, int index);
 // unless flags has LUMEN_MERGE_CPU, and falls back to the CPU if the GPU fails (the report says so).
 // Hot pixels are replaced first: those the camera's list in hot_dir holds (null: no list), and
 // those the burst shows if the camera moved, which the list then counts (native/src/hot.h).
+// With jpeg_path (else null), Lumen's photo of the merge (native/src/photo.h) is written there
+// first, as a JPEG with the manifest's orientation in EXIF. photo (or null) holds
+// LUMEN_PHOTO_PARAMS values: the exposure compensation in stops, then the metering spot's centre
+// x, y and spread (fractions of the frame). A failed photo leaves no file; the report says why
+// ("photo error: ...") and the DNG is still written.
 #define LUMEN_MERGE_CPU 1
+#define LUMEN_PHOTO_PARAMS 4
 LUMEN_API char* lumen_merge_dng(lumen_pool* p, int count, const char* manifest, size_t manifest_len,
                                 const char* path, const char* software, int threads, int flags,
-                                const char* hot_dir);
+                                const char* hot_dir, const char* jpeg_path, const double* photo);
 // Sets up OpenCL and builds the GPU merge and alignment kernels (~1 s, once per process), so the
 // first merge does not pay for it. With cache_dir (else null), compiled kernels are kept there and
 // later processes load them in a few ms. With sizes (else 0), also makes the GPU buffers for

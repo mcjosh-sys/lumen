@@ -224,6 +224,29 @@ final class MediaSaver {
         });
     }
 
+    /**
+     * Publishes Lumen's photo (a JPEG file made by native code, with only the orientation in its
+     * EXIF) as LUMEN_&lt;time&gt;.jpg with the shot's EXIF, deletes the file and reports it like any
+     * saved shot ({@code token} as passed).
+     */
+    void savePhoto(java.io.File src, ShotInfo shot, int token) {
+        io.execute(() -> {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(src.getPath(), o);
+            final int w = o.outWidth, h = o.outHeight;
+            Uri uri = write("jpg", "image/jpeg", out -> java.nio.file.Files.copy(src.toPath(), out),
+                    u -> writeExif(u, shot, w, h), token);
+            if (!src.delete()) Log.w(CameraController.TAG, "could not delete " + src);
+            if (uri != null) callback.onSaved(uri, loadThumbnail(uri), token);
+        });
+    }
+
+    /** Saves a JPEG as LUMEN_&lt;time&gt;&lt;suffix&gt;.jpg without reporting it as a shot (a comparison copy). */
+    void saveJpegCopy(byte[] data, String suffix) {
+        io.execute(() -> write("jpg", "image/jpeg", out -> out.write(data), null, 0, suffix));
+    }
+
     /** Takes ownership of {@code image} and closes it. */
     void saveDng(CameraCharacteristics chars, CaptureResult result, Image image, int orientationDeg) {
         io.execute(() -> {

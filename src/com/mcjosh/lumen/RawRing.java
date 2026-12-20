@@ -40,7 +40,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * With bursts on, a shutter press copies the held frames into the pool and writes them, with their
  * capture results, the camera characteristics and the gyro samples, as an LBF file (docs/lbf.md).
  * With merging on (Merge mode), the press instead (or also) merges the held frames with Lumen's
- * align and merge (liblumen.so) into a DNG, handed to a {@link MergeSink}.
+ * align and merge (liblumen.so) into a DNG and, with the photo on, renders Lumen's JPEG of the merge
+ * (native/src/photo.h), both handed to a {@link MergeSink}.
  * With auto exposure on (Merge mode), Lumen's AE (liblumen.so, native/src/ae.h) meters every third
  * frame on its own thread and, once the frame's capture result says how it was exposed, decides the
  * exposure time, ISO and post-RAW boost to request, handed to an {@link AeSink}.
@@ -48,13 +49,20 @@ import java.util.concurrent.atomic.AtomicInteger;
  * written and merged on a background-priority io thread (the merge's worker threads inherit it).
  */
 final class RawRing {
-    /** Receives merged DNGs (io thread). */
+    /**
+     * Receives merged DNGs and photos (io thread; a failure can also come on the thread that called
+     * {@link #burst}). {@code id} is the press's, as passed to {@link #burst}; every press gets
+     * exactly one onMerged or onMergeFailed.
+     */
     interface MergeSink {
         /** A press was taken: merging has started. */
         void onMergeStarted(int frames);
-        /** {@code dng} is a temporary file the sink publishes (and deletes). */
-        void onMerged(File dng, int frames, long elapsedMs, String report);
-        void onMergeFailed(String message);
+        /**
+         * {@code dng}, and {@code jpeg} (Lumen's photo; null when off or when it failed, which the
+         * report says), are temporary files the sink publishes (and deletes).
+         */
+        void onMerged(File dng, File jpeg, int frames, long elapsedMs, String report, int id);
+        void onMergeFailed(String message, int id);
     }
 
     /** Receives Lumen's exposure decisions (AE thread): what the preview and stills should request. */
@@ -76,6 +84,7 @@ final class RawRing {
         boolean mergeGpu = true;     // merge in OpenCL (falls back to the CPU)
         File burstDir;               // LBF bursts, null = off
         MergeSink merge;             // merged DNGs, null = off
+        boolean photo;               // with merge: also Lumen's photo (JPEG) of each merge
         AeSink ae;                   // Lumen's auto exposure (RAW10 only), null = off
         File workDir;
         File calibrationDir;         // this phone's calibration (the hot-pixel lists), null = none
@@ -96,6 +105,7 @@ final class RawRing {
     private final CameraCharacteristics chars;
     private final File burstDir;      // null: LBF bursts off
     private final MergeSink merge;    // null: merging off
+    private final boolean photo;      // Lumen's photo with each merge
     private final File workDir;       // temporary files (the merged DNG before it is published)
     private final File calibrationDir; // null: no hot-pixel lists
     private final GyroRecorder gyro;  // null without a gyroscope or with bursts and merging off
@@ -189,6 +199,7 @@ final class RawRing {
         this.chars = c.chars;
         this.burstDir = c.burstDir;
         this.merge = c.merge;
+        this.photo = c.merge != null && c.photo;
         this.workDir = c.workDir;
         this.calibrationDir = c.calibrationDir;
         // A manifest made only for merging (no LBF saved) needs only the result keys the merge reads:
@@ -506,27 +517,30 @@ final class RawRing {
     }
 
     /**
-     * Shutter press (any thread): saves the held frames as an LBF burst. False (logged) when the
-     * pool is not ready or the previous burst is still being written.
+     * Shutter press (any thread): saves the held frames as an LBF burst and, with merging on, merges
+     * them; {@code id} identifies the press to the {@link MergeSink}. False (logged, and the sink
+     * told) when the pool is not ready or the previous burst is still being processed. The photo
+     * takes the exposure compensation and metering spot of {@link #setAeControls} as they are now.
      */
-    boolean burst(long shutterNs, int orientation, long createdMs) {
+    boolean burst(long shutterNs, int orientation, long createdMs, int id) {
         if (!savesBursts()) return false;
         if (!poolReady || burstBusy) {
             String why = poolReady ? "the previous burst is still being processed" : "the frame buffer is not ready yet";
             Log.w(TAG, "burst skipped: " + why);
-            if (merge != null) merge.onMergeFailed("Merge skipped: " + why);
+            if (merge != null) merge.onMergeFailed("Merge skipped: " + why, id);
             return false;
         }
         if (merge != null) merge.onMergeStarted(hold);
         burstBusy = true;
-        h.post(() -> copyBurst(shutterNs, orientation, createdMs));
+        final double[] look = { aeEv, aeCx, aeCy, aeSigma };
+        h.post(() -> copyBurst(shutterNs, orientation, createdMs, id, look));
         return true;
     }
 
-    private void copyBurst(long shutterNs, int orientation, long createdMs) {
+    private void copyBurst(long shutterNs, int orientation, long createdMs, int id, double[] look) {
         Image[] frames = held.toArray(new Image[0]);
         if (frames.length == 0) {
-            if (merge != null) merge.onMergeFailed("Merge skipped: no frames yet");
+            if (merge != null) merge.onMergeFailed("Merge skipped: no frames yet", id);
             burstBusy = false;
             return;
         }
@@ -538,18 +552,20 @@ final class RawRing {
             int rc = NativeCore.poolCopy(pool, i, b, Math.min(frameBytes, b.capacity()));
             if (rc != 0) {
                 Log.e(TAG, "burst: copy of frame " + i + " failed: " + rc);
-                if (merge != null) merge.onMergeFailed("Merge failed: frame copy error " + rc);
+                if (merge != null) merge.onMergeFailed("Merge failed: frame copy error " + rc, id);
                 burstBusy = false;
                 return;
             }
         }
         double copyMs = (System.nanoTime() - t0) / 1e6;
-        io.post(() -> processBurst(ts, copyMs, shutterNs, orientation, createdMs));
+        io.post(() -> processBurst(ts, copyMs, shutterNs, orientation, createdMs, id, look));
     }
 
     // ---------------------------------------------------------------- io thread
 
-    private void processBurst(long[] ts, double copyMs, long shutterNs, int orientation, long createdMs) {
+    private void processBurst(long[] ts, double copyMs, long shutterNs, int orientation, long createdMs, int id,
+                              double[] look) {
+        boolean told = merge == null;
         try {
             long t0 = System.nanoTime();
             // The newest frame's result can trail its image a little.
@@ -637,19 +653,25 @@ final class RawRing {
             }
             if (merge != null) {
                 if (missing > 0) {
-                    merge.onMergeFailed("Merge failed: " + missing + " frames have no capture result");
+                    told = true;
+                    merge.onMergeFailed("Merge failed: " + missing + " frames have no capture result", id);
                 } else {
                     File out = new File(workDir, "merge_" + stamp + ".dng");
+                    File jpeg = photo ? new File(workDir, "merge_" + stamp + ".jpg") : null;
                     long m0 = System.nanoTime();
                     String report = NativeCore.mergeDng(pool, ts.length, manifest, out.getPath(),
                             app + " merge (" + ts.length + " frames)", 0, mergeGpu,
-                            calibrationDir != null ? calibrationDir.getPath() : null);
+                            calibrationDir != null ? calibrationDir.getPath() : null,
+                            jpeg != null ? jpeg.getPath() : null, look);
                     long ms = (System.nanoTime() - m0) / 1_000_000;
                     Log.i(TAG, "merge: " + report + "; total " + ms + " ms (json " + Math.round(jsonMs) + " ms: " + jsonParts + ")");
-                    if (report != null && report.startsWith("ok")) merge.onMerged(out, ts.length, ms, report);
-                    else {
+                    told = true;
+                    if (report != null && report.startsWith("ok")) {
+                        merge.onMerged(out, jpeg != null && jpeg.length() > 0 ? jpeg : null, ts.length, ms, report, id);
+                    } else {
                         out.delete();
-                        merge.onMergeFailed("Merge failed: " + report);
+                        if (jpeg != null) jpeg.delete();
+                        merge.onMergeFailed("Merge failed: " + report, id);
                     }
                 }
             }
@@ -663,6 +685,7 @@ final class RawRing {
             }
         } catch (RuntimeException e) {
             Log.e(TAG, "burst failed", e);
+            if (!told) merge.onMergeFailed("Merge failed: " + e.getMessage(), id);
         } finally {
             burstBusy = false;
         }

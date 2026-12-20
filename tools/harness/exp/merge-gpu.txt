@@ -1,5 +1,6 @@
-# Merge mode's recipe (Mode.MERGE_MAIN) as an experiment file: RAW10 ring, 8-frame merged DNG per
-# press, merged on the GPU (the default), exposed by Lumen's AE (ring.ae = off for the HAL's).
+# Merge mode's recipe (Mode.MERGE_MAIN) as an experiment file: RAW10 ring, 8-frame merged DNG and
+# Lumen's photo per press, merged on the GPU (the default), exposed by Lumen's AE (ring.ae = off
+# for the HAL's). The HAL's JPEG of each press is kept as LUMEN_<time>_HAL.jpg for comparison.
 # merge-cpu.txt is the same with the CPU merge.
 camera = 0
 raw = off
@@ -11,4 +12,6 @@ ring.seconds = 0
 ring.snapshot = 0
 ring.merge = on
 ring.ae = on
+ring.photo = on
+ring.halJpeg = on
 preview.android.statistics.lensShadingMapMode:byte = 1
