@@ -9,10 +9,11 @@
 //   lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu] [--single i]
 //       merged DNG (or one frame, --single, -1 = newest) like the app's Merge mode
 //   lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r] [--pool[-gpu]]
-//                        [--no-cpu]
+//                        [--no-cpu] [--plain]
 //       the GPU pipeline against the CPU merge: timings, reference, offsets and output difference;
 //       --pool: the GPU reads the frames from AHardwareBuffers like the app's pool (CPU-only usage;
-//       --pool-gpu with GPU usage), imported without a copy; --no-cpu: only the GPU runs, timed
+//       --pool-gpu with GPU usage), imported without a copy; --no-cpu: only the GPU runs, timed;
+//       --plain: the merge kernel without statistics, as the app runs it (nothing to compare)
 // The merge runs entirely on the GPU (OpenCL) when it is available; --cpu forces the CPU version.
 // LUMEN_CL_CACHE=<dir> keeps the compiled GPU kernels there between runs; LUMEN_CL_PROFILE=1 prints
 // each GPU kernel's time to stderr.
@@ -51,7 +52,7 @@ static int usage() {
             "       lumen-cli dng <burst.lbf> <out.dng> [--frames n] [--ref i] [--c x] [--threads t] [--cpu]\n"
             "                 [--single i]\n"
             "       lumen-cli mergecheck <burst.lbf> [--frames n] [--ref i] [--c x] [--threads t] [--runs r]"
-            " [--pool | --pool-gpu] [--no-cpu]\n");
+            " [--pool | --pool-gpu] [--no-cpu] [--plain]\n");
     return 2;
 }
 
@@ -333,6 +334,7 @@ static int cmd_mergecheck(int argc, char** argv) {
     bool cpu_too = true;
     for (int i = 3; i < argc; i++) {
         if (!strcmp(argv[i], "--no-cpu")) cpu_too = false;
+        else if (!strcmp(argv[i], "--plain")) mp.stats = false;
         else if (!strcmp(argv[i], "--pool")) pool_gpu = 0;
         else if (!strcmp(argv[i], "--pool-gpu")) pool_gpu = 1;
         else if (!strcmp(argv[i], "--ref") && i + 1 < argc) mp.ref = atoi(argv[++i]);
@@ -400,7 +402,7 @@ static int cmd_mergecheck(int argc, char** argv) {
         printf("GPU run %d: reference %d, %.0f ms in all\n", r + 1, gpu.ref, total);
         print_gpu(gpu.stats);
     }
-    if (!cpu_too) return 0;
+    if (!cpu_too || !mp.stats) return 0;   // --plain keeps no offsets to compare
     bool ok = true;
     if (gpu.ref != cpu.ref) {
         printf("reference: MISMATCH, CPU %d, GPU %d (the rest compares different merges)\n", cpu.ref, gpu.ref);
